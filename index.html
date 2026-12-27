@@ -1,0 +1,2976 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Baseplate Tag</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif;background:#000}#info{position:fixed;top:10px;left:10px;color:#fff}</style>
+</head>
+<body>
+<div id="info">Gorilla Zombies: open on your Quest and press ENTER VR<br>Hand tracking supported on compatible Quest browsers</div>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ---------- Settings you can change ----------
+const ARM_LENGTH = 1.2;    // 1 = hands exactly on controllers, bigger = longer reach
+const BODY_HEIGHT = 0.5;   // lowest your head can go
+const JUMP_BOOST = 1.3;
+const MAX_SPEED = 6.5;
+const STICK_SPEED = 2;     // left joystick walking, in case you get stuck
+const GRAVITY = 9.8;
+const HAND_SIZE = 0.07;
+let half = 20;             // size of the current map
+const TURN_SPEED = 2;      // smooth turn, right joystick
+const MAG_SIZE = 8;
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x4a3b63, 16, 70);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 1.6, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer, { optionalFeatures: ['hand-tracking', 'local-floor', 'bounded-floor'] }));
+
+function canvasTexture(w, h, draw) {
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  draw(canvas.getContext('2d'));
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+const mat = (color, extra) => new THREE.MeshStandardMaterial({ color, roughness: 0.85, ...extra });
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const ball = r => new THREE.SphereGeometry(r, 16, 12);
+const capsule = (r, l) => new THREE.CapsuleGeometry(r, l, 4, 10);
+function part(parent, geometry, material, x, y, z) {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// Sunset sky, moon, stars
+const sky = new THREE.Mesh(new THREE.SphereGeometry(90, 24, 16), new THREE.MeshBasicMaterial({
+  side: THREE.BackSide, fog: false, depthWrite: false,
+  map: canvasTexture(4, 256, g => {
+    const c = g.createLinearGradient(0, 0, 0, 256);
+    c.addColorStop(0, '#0b0e2a'); c.addColorStop(0.35, '#2b2457');
+    c.addColorStop(0.48, '#e0705a'); c.addColorStop(0.55, '#4a3b63'); c.addColorStop(1, '#1a1626');
+    g.fillStyle = c; g.fillRect(0, 0, 4, 256);
+  })
+}));
+scene.add(sky);
+const moon = new THREE.Mesh(ball(2.5), new THREE.MeshBasicMaterial({ color: 0xfff3d0, fog: false }));
+moon.position.set(30, 40, -60);
+sky.add(moon);
+const starPoints = [];
+for (let i = 0; i < 300; i++) {
+  const v = new THREE.Vector3().randomDirection().multiplyScalar(85);
+  v.y = Math.abs(v.y) + 8;
+  starPoints.push(v);
+}
+sky.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(starPoints),
+  new THREE.PointsMaterial({ color: 0xffffff, size: 0.35, fog: false })));
+
+// Lights and shadows
+scene.add(new THREE.HemisphereLight(0xb9c4ff, 0x3a2c22, 1.3));
+const sun = new THREE.DirectionalLight(0xffd2a0, 2.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -12, right: 12, top: 12, bottom: -12, near: 1, far: 50 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.02;
+scene.add(sun, sun.target);
+
+// Baseplate with a grass texture
+const grass = canvasTexture(256, 256, g => {
+  g.fillStyle = '#4c6b39'; g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2500; i++) {
+    g.fillStyle = ['#3d5a2e', '#5b7d43', '#6a8a4a', '#54482f'][i % 4];
+    g.fillRect(Math.random() * 256, Math.random() * 256, 3, 5);
+  }
+});
+grass.wrapS = grass.wrapT = THREE.RepeatWrapping;
+grass.repeat.set(12, 12);
+const plate = part(scene, box(40, 1, 40), mat(0xffffff, { map: grass }), 0, -0.5, 0);
+plate.castShadow = false;
+plate.receiveShadow = true;
+
+// Trees, rocks, lanterns and crystals
+// Blocky pixel textures
+function pixels(colors, extra) {
+  const texture = canvasTexture(16, 16, g => {
+    for (let x = 0; x < 16; x += 2) for (let y = 0; y < 16; y += 2) {
+      g.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+      g.fillRect(x, y, 2, 2);
+    }
+    extra?.(g);
+  });
+  texture.magFilter = THREE.NearestFilter;
+  return texture;
+}
+const unit = new THREE.BoxGeometry(1, 1, 1);
+const bark = mat(0xffffff, { map: pixels(['#4b2a18', '#5c351f', '#6e4128', '#7b4a2e']) });
+const leaves = mat(0xffffff, { map: pixels(['#247d17', '#2f9a1c', '#3fb524', '#55c92c', '#1d6614']) });
+const stone = mat(0x6d6a75, { flatShading: true });
+// [x, y, z, width, height, depth, tilt]
+const woodBlocks = [[0, 1.3, 0, 0.5, 2.6, 0.5, 0], [0, 0.2, 0, 0.78, 0.4, 0.78, 0],
+  [-0.45, 2.2, 0, 0.8, 0.26, 0.26, -0.6], [0.45, 2.1, 0, 0.8, 0.26, 0.26, 0.6]];
+const leafBlocks = [[0, 3.9, 0, 1.6, 1.3, 1.6, 0], [-0.95, 3.1, 0.15, 1.3, 1.2, 1.4, 0], [0.95, 3.0, -0.1, 1.25, 1.15, 1.3, 0],
+  [0.1, 2.95, 0.8, 1.15, 1.1, 1.1, 0], [-0.1, 3.2, -0.85, 1.2, 1.2, 1.1, 0]];
+const rockShape = new THREE.DodecahedronGeometry(0.5), crystalShape = new THREE.OctahedronGeometry(0.25);
+const glowTexture = canvasTexture(64, 64, g => {
+  const c = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  c.addColorStop(0, 'rgba(255,255,255,1)'); c.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = c; g.fillRect(0, 0, 64, 64);
+});
+function glow(parent, color, size, x, y, z) {
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, color, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false }));
+  sprite.position.set(x, y, z);
+  sprite.scale.setScalar(size);
+  parent.add(sprite);
+  return sprite;
+}
+const shine = color => mat(color, { emissive: color, emissiveIntensity: 1.6 });
+const flame = shine(0xffa040), cyan = shine(0x35d6ff), pink = shine(0xc04cff);
+glow(sky, 0xfff0c0, 16, 30, 40, -59);
+
+function lantern(map, x, z, light) {
+  part(map, box(0.1, 1.4, 0.1), bark, x, 0.7, z);
+  part(map, box(0.22, 0.26, 0.22), flame, x, 1.5, z);
+  glow(map, 0xff9030, 1.6, x, 1.5, z);
+  if (light) { const l = new THREE.PointLight(0xff9030, 8, 9); l.position.set(x, 1.6, z); map.add(l); }
+}
+function buildMap(size, treeCount) {
+  const map = new THREE.Group(), solid = [];
+  let seed = size;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const wooden = new THREE.InstancedMesh(unit, bark, treeCount * woodBlocks.length);
+  const leafy = new THREE.InstancedMesh(unit, leaves, treeCount * leafBlocks.length);
+  const rocks = new THREE.InstancedMesh(rockShape, stone, treeCount);
+  const m = new THREE.Object3D();
+  const set = (mesh, i, x, y, z, w, h, d, tilt = 0) => {
+    m.position.set(x, y, z); m.scale.set(w, h, d); m.rotation.set(0, 0, tilt);
+    m.updateMatrix(); mesh.setMatrixAt(i, m.matrix);
+  };
+  const solidBox = (x, z, r, low, high) => solid.push(new THREE.Box3(
+    new THREE.Vector3(x - r, low, z - r), new THREE.Vector3(x + r, high, z + r)));
+  for (let i = 0; i < treeCount; i++) {
+    let x, z;
+    do { x = (random() * 2 - 1) * (size - 1.8); z = (random() * 2 - 1) * (size - 1.8); }
+    // zombie map keeps trees at the edges, survival map only keeps the start clear
+    while (size <= 20 ? Math.max(Math.abs(x), Math.abs(z)) < 17 : Math.hypot(x, z) < 6);
+    const k = 1 + random() * 0.25;
+    woodBlocks.forEach(([bx, by, bz, w, h, d, t], j) =>
+      set(wooden, i * woodBlocks.length + j, x + bx * k, by * k, z + bz * k, w * k, h * k, d * k, t));
+    leafBlocks.forEach(([bx, by, bz, w, h, d], j) =>
+      set(leafy, i * leafBlocks.length + j, x + bx * k, by * k, z + bz * k, w * k, h * k, d * k));
+    solidBox(x, z, 0.27 * k, 0, 2.4 * k);
+    solidBox(x, z, 1.35 * k, 2.4 * k, 4.5 * k);
+    const rs = 0.3 + random() * 0.6;
+    set(rocks, i, x + 1.2, 0.1, z + 0.8, rs, rs, rs);
+  }
+  for (const mesh of [wooden, leafy, rocks]) {
+    mesh.castShadow = mesh.receiveShadow = true; mesh.frustumCulled = false; map.add(mesh);
+  }
+  [[-5, -7], [5, -7], [-6, 6], [6, 6]].forEach(([x, z], i) => lantern(map, x, z, i < 2));
+  const reach = size <= 20 ? 14 : size - 8;
+  for (let i = 0; i < (size <= 20 ? 8 : 30); i++) {
+    const x = (random() * 2 - 1) * reach, z = (random() * 2 - 1) * reach;
+    if (Math.hypot(x, z) < 6) continue;
+    const material = i % 2 ? cyan : pink;
+    part(map, crystalShape, material, x, 0.3, z).scale.y = 2;
+    glow(map, material.color, 2, x, 0.4, z);
+  }
+  map.userData.solid = solid;
+  scene.add(map);
+  return map;
+}
+// ---------- Survival neighborhood (random every time) ----------
+const TOWN_HALF = 90;
+const paint = new THREE.MeshLambertMaterial({ vertexColors: true });
+const lampGlow = new THREE.MeshBasicMaterial({ color: 0xffd9a0, toneMapped: false });
+
+// every prop is merged into one vertex colored shape, so the map draws fast
+function tint(geometry, color, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
+  const g = geometry.index ? geometry.toNonIndexed() : geometry.clone();
+  g.deleteAttribute('uv');
+  g.applyMatrix4(new THREE.Matrix4().compose(new THREE.Vector3(x, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), new THREE.Vector3(1, 1, 1)));
+  const c = new THREE.Color(color), n = g.attributes.position.count, colors = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) colors.set([c.r, c.g, c.b], i * 3);
+  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return g;
+}
+const B = (color, w, h, d, x, y, z, rx, ry, rz) => tint(box(w, h, d), color, x, y, z, rx, ry, rz);
+const Cyl = (color, top, bottom, h, x, y, z, sides = 8, rx, ry, rz) =>
+  tint(new THREE.CylinderGeometry(top, bottom, h, sides), color, x, y, z, rx, ry, rz);
+const lump = (color, r, x, y, z) => tint(new THREE.IcosahedronGeometry(r, 0), color, x, y, z, r * 3, x * 5, 0);
+const prop = list => mergeGeometries(list);
+// side outline [front-back, height] with a width, for car bodies
+function side(color, points, width) {
+  const g = new THREE.ExtrudeGeometry(new THREE.Shape(points.map(([z, y]) => new THREE.Vector2(z, y))),
+    { depth: width, bevelEnabled: false });
+  g.translate(0, 0, -width / 2);
+  g.rotateY(-Math.PI / 2);
+  return tint(g, color);
+}
+
+function car(body, kind) {
+  const glass = 0x1d2733, list = [];
+  if (kind === 'van') {
+    list.push(side(body, [[-2.3, 0.45], [2.3, 0.45], [2.3, 2.05], [-1.1, 2.05], [-1.7, 1.25], [-2.3, 1.15]], 1.95));
+    list.push(side(glass, [[-1.6, 1.3], [-0.4, 1.3], [-0.4, 1.9], [-1.15, 1.9]], 1.97));
+  } else {
+    list.push(side(body, [[-2.2, 0.4], [2.2, 0.4], [2.2, 1.0], [-1.0, 1.05], [-2.2, 0.85]], 1.85));
+    const cab = kind === 'pickup' ? [[-1.0, 1.0], [0.6, 1.0], [0.6, 1.75], [-0.5, 1.75]]
+      : kind === 'jeep' ? [[-0.9, 1.0], [2.1, 1.0], [2.1, 1.85], [-0.6, 1.85]]
+      : [[-1.0, 1.0], [1.5, 1.0], [0.9, 1.6], [-0.4, 1.6]];
+    const top = cab[2][1];
+    list.push(side(glass, cab, 1.72));
+    list.push(B(body, 1.76, 0.09, cab[2][0] - cab[3][0] + 0.1, 0, top + 0.02, (cab[2][0] + cab[3][0]) / 2));
+    list.push(B(body, 1.77, top - 1, 0.1, 0, (top + 1) / 2, (cab[0][0] + cab[1][0]) / 2));
+    if (kind === 'pickup') [-0.9, 0.9].forEach(x => list.push(B(body, 0.08, 0.3, 1.55, x, 1.13, 1.4)));
+    if (kind === 'police') {
+      list.push(B(0x2a2c31, 1.88, 0.55, 1.5, 0, 0.7, -1.55), B(0x2a2c31, 1.88, 0.55, 0.9, 0, 0.7, 1.7));
+      list.push(B(0xa03030, 0.55, 0.16, 0.3, -0.35, top + 0.14, 0.25), B(0x2c4fa0, 0.55, 0.16, 0.3, 0.35, top + 0.14, 0.25));
+    }
+  }
+  const length = kind === 'van' ? 2.3 : 2.2;
+  [-1, 1].forEach(s => [-1.4, 1.4].forEach(z => {
+    list.push(Cyl(0x151517, 0.42, 0.42, 0.28, s * 0.9, 0.42, z, 10, 0, 0, Math.PI / 2));
+    list.push(Cyl(0x77777c, 0.18, 0.18, 0.3, s * 0.91, 0.42, z, 8, 0, 0, Math.PI / 2));
+  }));
+  list.push(B(0x333338, 1.9, 0.18, 0.15, 0, 0.55, -length), B(0x333338, 1.9, 0.18, 0.15, 0, 0.55, length));
+  [-0.6, 0.6].forEach(x => list.push(B(0xd8cfa8, 0.35, 0.14, 0.04, x, 0.78, -length - 0.01),
+    B(0x8c2b22, 0.3, 0.14, 0.04, x, 0.78, length + 0.01)));
+
+  // Small consistent exterior details: wheel arches, tires, hubs, lamps and bumpers.
+  [-1.35, 1.35].forEach(z => [-0.98, 0.98].forEach(x => {
+    const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.16, 10), mat(0x17191d, {roughness:1}));
+    tire.rotation.z = Math.PI / 2;
+    tire.position.set(x, 0.36, z);
+    tire.castShadow = true;
+    list.push(tire);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.17, 8), mat(0x9ba1a8, {metalness:0.35,roughness:0.55}));
+    hub.rotation.z = Math.PI / 2; hub.position.set(x * 1.015, 0.36, z);
+    list.push(hub);
+  }));
+  [-0.82, 0.82].forEach(x => {
+    list.push(B(0xf2dca2, 0.22, 0.12, 0.045, x, 0.76, -2.205));
+    list.push(B(0x9d2525, 0.18, 0.1, 0.045, x, 0.65, 2.205));
+  });
+  list.push(B(0x34383d, 1.8, 0.12, 0.12, 0, 0.38, -2.22));
+  return prop(list);
+}
+
+function roundTree(leaf) {
+  const foliage = mat(leaf, {roughness:1, flatShading:true});
+  const barkDetail = mat(0x62412b, {roughness:1, flatShading:true});
+  return prop([
+    Cyl(0x4a3426, 0.16, 0.3, 2.6, 0, 1.3, 0, 6),
+    Cyl(0x4a3426, 0.06, 0.1, 1.2, 0.45, 2.3, 0, 5, 0, 0, -0.8),
+    lump(leaf, 1.35, 0, 3.45, 0), lump(leaf, 0.92, -0.92, 2.95, 0.28),
+    lump(leaf, 0.95, 0.92, 3.05, -0.22), lump(leaf, 0.82, 0.18, 4.22, 0.35),
+    B(0x62412b,0.075,0.9,0.075,-0.34,2.45,0.02,0,0,-0.7),
+    B(0x62412b,0.075,0.85,0.075,0.38,2.55,0.02,0,0,0.65)
+  ]);
+}
+function pineTree(leaf) {
+  const list = [Cyl(0x40291c, 0.16, 0.24, 1.4, 0, 0.7, 0, 6)];
+  for (let i = 0; i < 4; i++)
+    list.push(tint(new THREE.ConeGeometry(1.6 - i * 0.28, 1.5, 7), leaf, 0, 1.8 + i * 0.85, 0));
+  return prop(list);
+}
+
+function makeProps() {
+  const wood = 0x7a5638, grey = 0x8a8a90, dark = 0x2c2c30, rust = 0x6e3f28;
+  const fence = [B(wood, 2, 0.1, 0.06, 0, 0.35, 0), B(wood, 2, 0.1, 0.06, 0, 0.8, 0)];
+  for (let i = 0; i < 8; i++) fence.push(B(wood, 0.16, 1.0 + (i % 3) * 0.04, 0.05, -0.88 + i * 0.25, 0.53, 0.04));
+  const chain = [-1.45, 1.45].map(x => Cyl(grey, 0.04, 0.04, 2, x, 1, 0, 6));
+  for (let i = -5; i <= 5; i++) [-0.75, 0.75].forEach(r => chain.push(B(0x63666c, 0.02, 2.4, 0.02, i * 0.25, 1, 0, 0, 0, r)));
+  chain.push(B(grey, 2.95, 0.06, 0.06, 0, 1.95, 0));
+  const bench = [B(wood, 1.8, 0.08, 0.5, 0, 0.5, 0), B(wood, 1.8, 0.3, 0.07, 0, 0.9, 0.27, -0.15)];
+  [-0.75, 0.75].forEach(x => bench.push(B(dark, 0.08, 0.5, 0.45, x, 0.25, 0), B(dark, 0.08, 0.6, 0.06, x, 0.75, 0.27)));
+  const picnic = [B(wood, 1.9, 0.08, 0.8, 0, 0.78, 0), B(wood, 1.9, 0.07, 0.28, 0, 0.45, 0.7), B(wood, 1.9, 0.07, 0.28, 0, 0.45, -0.7)];
+  [-0.7, 0.7].forEach(x => picnic.push(B(wood, 0.1, 0.9, 0.1, x, 0.4, 0.3, 0.5), B(wood, 0.1, 0.9, 0.1, x, 0.4, -0.3, -0.5),
+    B(wood, 0.1, 0.08, 1.6, x, 0.4, 0)));
+  const pallet = [];
+  for (let i = 0; i < 5; i++) pallet.push(B(wood, 1.2, 0.04, 0.16, 0, 0.17, -0.5 + i * 0.25));
+  [-0.5, 0, 0.5].forEach(x => pallet.push(B(0x5e4029, 0.12, 0.12, 1.16, x, 0.08, 0)));
+  const cart = [B(grey, 0.6, 0.05, 0.9, 0, 0.55, 0), B(grey, 0.04, 0.45, 0.9, -0.3, 0.8, 0), B(grey, 0.04, 0.45, 0.9, 0.3, 0.8, 0),
+    B(grey, 0.6, 0.45, 0.04, 0, 0.8, -0.45), B(0x8c3028, 0.66, 0.06, 0.06, 0, 1.08, 0.52)];
+  [-0.25, 0.25].forEach(x => [-0.35, 0.4].forEach(z => cart.push(B(grey, 0.03, 0.5, 0.03, x, 0.3, z), B(dark, 0.06, 0.12, 0.12, x, 0.06, z))));
+  const sawhorse = [];
+  for (let i = 0; i < 6; i++) sawhorse.push(B(i % 2 ? 0xd8d5cc : 0xc2641e, 0.3, 0.25, 0.08, -0.75 + i * 0.3, 0.85, 0));
+  [-0.75, 0.75].forEach(x => sawhorse.push(B(0xb9b6ad, 0.08, 1, 0.08, x, 0.45, 0.2, -0.35), B(0xb9b6ad, 0.08, 1, 0.08, x, 0.45, -0.2, 0.35)));
+  const crate = [B(0x8a6238, 0.9, 0.9, 0.9, 0, 0.45, 0)];
+  [-0.455, 0.455].forEach(z => crate.push(B(0x5e4029, 0.1, 1.15, 0.02, 0, 0.45, z, 0, 0, 0.78), B(0x5e4029, 0.9, 0.1, 0.02, 0, 0.85, z)));
+  const grass = [];
+  for (let i = 0; i < 7; i++) {
+    const a = i * 0.9, lean = 0.45 * (i ? 1 : 0);
+    grass.push(tint(new THREE.ConeGeometry(0.05, 0.5 + (i % 3) * 0.12, 3), i % 2 ? 0x5d6b35 : 0x76713c,
+      Math.cos(a) * 0.12, 0.25, Math.sin(a) * 0.12, Math.sin(a) * lean, 0, -Math.cos(a) * lean));
+  }
+  const litter = [B(0xb0aa9a, 0.3, 0.01, 0.22, 0, 0.035, 0, 0, 0.4), B(0x7a6a52, 0.18, 0.08, 0.14, 0.5, 0.05, 0.3, 0, 1),
+    B(0x56605a, 0.07, 0.07, 0.2, -0.4, 0.05, 0.4, 0, 2), B(0x8c3028, 0.09, 0.09, 0.14, 0.2, 0.05, -0.5)];
+  return {
+    trees: [roundTree(0x4f6134), roundTree(0x5f6a33), roundTree(0x76663a), pineTree(0x34492f)],
+    cars: [car(0x8c2f2a, 'sedan'), car(0x2d4a85, 'sedan'), car(0xc9c6bd, 'police'), car(rust, 'sedan'),
+      car(0xb8b6ae, 'van'), car(0x8a302b, 'pickup'), car(0xb98a2c, 'sedan'), car(0x55603f, 'jeep')],
+    bush: prop([lump(0x46592f, 0.55, 0, 0.35, 0), lump(0x536335, 0.4, 0.5, 0.25, 0.15), lump(0x3d5029, 0.4, -0.45, 0.28, -0.1)]),
+    rock: prop([lump(0x6c6a70, 0.6, 0, 0.2, 0), lump(0x5d5b63, 0.35, 0.55, 0.1, 0.2)]),
+    grass: prop(grass), litter: prop(litter), fence: prop(fence), chain: prop(chain), bench: prop(bench),
+    picnic: prop(picnic), pallet: prop(pallet), cart: prop(cart), sawhorse: prop(sawhorse), crate: prop(crate),
+    barrel: prop([Cyl(rust, 0.33, 0.33, 0.95, 0, 0.48, 0, 10), Cyl(dark, 0.345, 0.345, 0.05, 0, 0.3, 0, 10), Cyl(dark, 0.345, 0.345, 0.05, 0, 0.68, 0, 10)]),
+    tire: prop([tint(new THREE.TorusGeometry(0.33, 0.14, 6, 12), 0x19191b, 0, 0.14, 0, Math.PI / 2)]),
+    cone: prop([B(0xb4561c, 0.45, 0.06, 0.45, 0, 0.03, 0), Cyl(0xc2641e, 0.04, 0.17, 0.7, 0, 0.4, 0, 8), Cyl(0xd8d5cc, 0.085, 0.11, 0.12, 0, 0.45, 0, 8)]),
+    barrier: prop([B(0x8d8a85, 2.2, 0.25, 0.7, 0, 0.125, 0), B(0x99968f, 2.2, 0.65, 0.3, 0, 0.55, 0)]),
+    dumpster: prop([B(0x3d5540, 2.1, 1.15, 1.2, 0, 0.72, 0), B(0x2c3d30, 2.2, 0.1, 1.3, 0, 1.36, 0, -0.08),
+      B(0x2c3d30, 0.12, 0.5, 0.1, -0.7, 0.8, 0.63), B(0x2c3d30, 0.12, 0.5, 0.1, 0.7, 0.8, 0.63),
+      Cyl(dark, 0.12, 0.12, 0.1, -0.8, 0.12, 0.45, 8, 0, 0, Math.PI / 2), Cyl(dark, 0.12, 0.12, 0.1, 0.8, 0.12, 0.45, 8, 0, 0, Math.PI / 2)]),
+    can: prop([Cyl(0x6d7076, 0.34, 0.29, 0.9, 0, 0.45, 0, 10), Cyl(0x5a5d63, 0.38, 0.38, 0.09, 0, 0.94, 0, 10), B(dark, 0.18, 0.06, 0.06, 0, 1.02, 0)]),
+    mailbox: prop([B(wood, 0.12, 1.1, 0.12, 0, 0.55, 0), B(0x9a9da3, 0.3, 0.22, 0.55, 0, 1.2, 0),
+      Cyl(0x9a9da3, 0.15, 0.15, 0.55, 0, 1.31, 0, 8, Math.PI / 2), B(0x9c2f28, 0.03, 0.22, 0.12, 0.17, 1.38, 0.1)]),
+    lamp: prop([Cyl(grey, 0.16, 0.2, 0.35, 0, 0.17, 0, 8), Cyl(grey, 0.07, 0.11, 5, 0, 2.5, 0, 8),
+      B(grey, 0.08, 0.08, 1.2, 0, 4.95, -0.55), B(0x55585e, 0.34, 0.16, 0.6, 0, 4.9, -1.25)]),
+    signpost: prop([Cyl(grey, 0.045, 0.045, 2.2, 0, 1.1, 0, 6)]),
+    garden: prop([B(0x4a3527, 2.4, 0.16, 1.4, 0, 0.08, 0), B(wood, 2.5, 0.22, 0.08, 0, 0.11, 0.72), B(wood, 2.5, 0.22, 0.08, 0, 0.11, -0.72),
+      B(wood, 0.08, 0.22, 1.44, 1.25, 0.11, 0), lump(0x6b6a34, 0.22, -0.7, 0.3, 0.2), lump(0x7a5c30, 0.18, 0.1, 0.27, -0.3),
+      lump(0x55602f, 0.26, 0.75, 0.33, 0.1), B(0x6f5a35, 0.03, 0.55, 0.03, -0.2, 0.4, 0.2, 0.3)])
+  };
+}
+let props = null;
+
+function buildTown(seed) {
+  let state = seed >>> 0;
+  const random = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const between = (a, b) => a + random() * (b - a);
+  const pick = list => list[Math.floor(random() * list.length)];
+  const shuffle = list => {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+    return list;
+  };
+  props ||= makeProps();
+  const town = new THREE.Group();
+  const chunks = new Map(), buckets = new Map(), solid = [], lamps = [], cars = [];
+  const chunkAt = (x, z) => {
+    const key = Math.floor(x / 30) + ',' + Math.floor(z / 30);
+    if (!chunks.has(key)) chunks.set(key, {
+      x: (Math.floor(x / 30) + 0.5) * 30, z: (Math.floor(z / 30) + 0.5) * 30, ground: [], big: [], small: [], extra: new THREE.Group()
+    });
+    return chunks.get(key);
+  };
+  const matrix = new THREE.Matrix4(), turnQ = new THREE.Quaternion(), up3 = new THREE.Vector3(0, 1, 0);
+  function place(geometry, x, z, yaw = 0, scale = 1, level = 'big', y = 0) {
+    matrix.compose(new THREE.Vector3(x, y, z), turnQ.setFromAxisAngle(up3, yaw), new THREE.Vector3(scale, scale, scale));
+    chunkAt(x, z)[level].push(geometry.clone().applyMatrix4(matrix));
+  }
+  // simple boxes you can stand on, climb and push off
+  function block(x0, y0, z0, x1, y1, z1) {
+    const b = new THREE.Box3(new THREE.Vector3(x0, y0, z0), new THREE.Vector3(x1, y1, z1));
+    solid.push(b);
+    for (let i = Math.floor((x0 - 1) / 8); i <= Math.floor((x1 + 1) / 8); i++)
+      for (let j = Math.floor((z0 - 1) / 8); j <= Math.floor((z1 + 1) / 8); j++) {
+        const key = i + ',' + j;
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(b);
+      }
+  }
+  // a turned object is covered by a row of small boxes along its length
+  function blockTurned(x, z, yaw, width, length, low, high) {
+    const count = Math.max(1, Math.ceil(length / width * 2));
+    const sin = Math.sin(yaw), cos = Math.cos(yaw), step = length / count;
+    for (let i = 0; i < count; i++) {
+      const d = -length / 2 + step * (i + 0.5), cx = x + sin * d, cz = z + cos * d;
+      const hx = Math.abs(cos) * width / 2 + Math.abs(sin) * step / 2;
+      const hz = Math.abs(sin) * width / 2 + Math.abs(cos) * step / 2;
+      block(cx - hx, low, cz - hz, cx + hx, high, cz + hz);
+    }
+  }
+
+  // flat pieces of ground from four corners
+  function quad(a, b, c, d, color, y) {
+    const flip = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0;
+    const order = flip ? [a, c, b, a, d, c] : [a, b, c, a, c, d];
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(order.flatMap(p => [p[0], y, p[1]]), 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(order.flatMap(() => [0, 1, 0]), 3));
+    const col = new THREE.Color(color);
+    g.setAttribute('color', new THREE.Float32BufferAttribute(order.flatMap(() => [col.r, col.g, col.b]), 3));
+    chunkAt((a[0] + c[0]) / 2, (a[1] + c[1]) / 2).ground.push(g);
+  }
+  const rect = (x0, z0, x1, z1, color, y) => quad([x0, z0], [x1, z0], [x1, z1], [x0, z1], color, y);
+  // long rectangles are cut into pieces so far away parts can be hidden
+  function strip(x0, z0, x1, z1, color, y) {
+    const nx = Math.max(1, Math.ceil((x1 - x0) / 10)), nz = Math.max(1, Math.ceil((z1 - z0) / 10));
+    for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++)
+      rect(x0 + (x1 - x0) * i / nx, z0 + (z1 - z0) * j / nz, x0 + (x1 - x0) * (i + 1) / nx, z0 + (z1 - z0) * (j + 1) / nz, color, y);
+  }
+  function blob(x, z, r, color, y) {
+    const points = [];
+    for (let i = 0; i < 8; i++) {
+      const a = i / 8 * Math.PI * 2, d = r * between(0.6, 1.2);
+      points.push([x + Math.cos(a) * d, z + Math.sin(a) * d]);
+    }
+    for (let i = 0; i < 8; i += 2) quad([x, z], points[i], points[i + 1], points[(i + 2) % 8], color, y);
+  }
+
+  const ASPHALT = 0x333438, WALK = 0x85827d, CURB = 0xa09d96, YELLOW = 0xa8862f, WHITE = 0xb6b3aa;
+
+  // ----- road network: a shuffled grid with some streets missing, always connected -----
+  const lines = () => {
+    const gaps = shuffle([38, 42, 60]), at = [-70];
+    gaps.forEach(g => at.push(at[at.length - 1] + g));
+    return { at, big: gaps.indexOf(60) };
+  };
+  const gx = lines(), gz = lines(), xs = gx.at, zs = gz.at;
+  const market = { i: gx.big, j: gz.big };
+  let edges = [];
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    if (i < 3) edges.push({ a: [i, j], b: [i + 1, j] });
+    if (j < 3) edges.push({ a: [i, j], b: [i, j + 1] });
+  }
+  const connected = list => {
+    const seen = new Set(['0,0']), queue = [[0, 0]];
+    while (queue.length) {
+      const [i, j] = queue.pop();
+      for (const e of list) for (const [from, to] of [[e.a, e.b], [e.b, e.a]])
+        if (from[0] === i && from[1] === j && !seen.has(to + '')) { seen.add(to + ''); queue.push(to); }
+    }
+    return seen.size === 16;
+  };
+  const nextToMarket = e => [e.a, e.b].every(([i, j]) =>
+    (i === market.i || i === market.i + 1) && (j === market.j || j === market.j + 1));
+  let removed = 0;
+  for (const e of shuffle([...edges])) {
+    if (removed >= 6 || nextToMarket(e)) continue;
+    const rest = edges.filter(o => o !== e);
+    if (connected(rest)) { edges = rest; removed++; }
+  }
+  const hasRoad = (i, j, k, l) => edges.some(e => e.a[0] === i && e.a[1] === j && e.b[0] === k && e.b[1] === l);
+
+  const nodes = [];
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    const dirs = [];
+    for (const [di, dj] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+      if (hasRoad(i, j, i + di, j + dj) || hasRoad(i + di, j + dj, i, j)) dirs.push([di, dj]);
+    }
+    const curve = dirs.length === 2 && dirs[0][0] * dirs[1][0] + dirs[0][1] * dirs[1][1] === 0;
+    nodes.push({ i, j, x: xs[i], z: zs[j], dirs, curve, trim: curve ? 10 : 5.5 });
+  }
+  const nodeAt = (i, j) => nodes[i * 4 + j];
+
+  // straight roads
+  for (const e of edges) {
+    const a = nodeAt(...e.a), b = nodeAt(...e.b), alongX = a.j === b.j;
+    const start = (alongX ? a.x : a.z) + a.trim, end = (alongX ? b.x : b.z) - b.trim, mid = alongX ? a.z : a.x;
+    const piece = (u0, u1, v0, v1, color, y) => alongX
+      ? strip(u0, mid + v0, u1, mid + v1, color, y) : strip(mid + v0, u0, mid + v1, u1, color, y);
+    piece(start, end, -3.5, 3.5, ASPHALT, 0.012);
+    [-1, 1].forEach(s => {
+      piece(start, end, Math.min(s * 3.5, s * 5.5), Math.max(s * 3.5, s * 5.5), WALK, 0.022);
+      piece(start, end, Math.min(s * 3.5, s * 3.75), Math.max(s * 3.5, s * 3.75), CURB, 0.03);
+      for (let u = start + 2; u < end; u += 2)
+        piece(u, u + 0.05, Math.min(s * 3.75, s * 5.5), Math.max(s * 3.75, s * 5.5), 0x6a6763, 0.032);
+    });
+    for (let u = start + 1; u < end - 1.5; u += 3.5) if (random() > 0.12) piece(u, u + 1.6, -0.08, 0.08, YELLOW, 0.022);
+  }
+
+  // intersections, T junctions, curves and dead ends
+  for (const n of nodes) {
+    const { x, z, dirs } = n;
+    if (n.curve) {
+      const [da, db] = dirs, cx = x + (da[0] + db[0]) * 10, cz = z + (da[1] + db[1]) * 10;
+      const at = (r, t) => [cx - (db[0] * Math.cos(t) + da[0] * Math.sin(t)) * r, cz - (db[1] * Math.cos(t) + da[1] * Math.sin(t)) * r];
+      for (let k = 0; k < 10; k++) {
+        const t0 = k / 10 * Math.PI / 2, t1 = (k + 1) / 10 * Math.PI / 2;
+        const band = (r0, r1, color, y, from = t0, to = t1) => quad(at(r0, from), at(r1, from), at(r1, to), at(r0, to), color, y);
+        band(6.5, 13.5, ASPHALT, 0.012);
+        band(4.5, 6.5, WALK, 0.022);
+        band(13.5, 15.5, WALK, 0.022);
+        band(6.25, 6.5, CURB, 0.03);
+        band(13.5, 13.75, CURB, 0.03);
+        if (k % 2 === 0) band(9.92, 10.08, YELLOW, 0.022);
+      }
+      continue;
+    }
+    if (dirs.length === 1) {
+      const ring = (r0, r1, color, y) => {
+        for (let k = 0; k < 16; k++) {
+          const a = k / 16 * Math.PI * 2, b = (k + 1) / 16 * Math.PI * 2;
+          quad([x + Math.cos(a) * r0, z + Math.sin(a) * r0], [x + Math.cos(a) * r1, z + Math.sin(a) * r1],
+            [x + Math.cos(b) * r1, z + Math.sin(b) * r1], [x + Math.cos(b) * r0, z + Math.sin(b) * r0], color, y);
+        }
+      };
+      ring(5.6, 7.4, WALK, 0.008);
+      ring(0, 5.6, ASPHALT, 0.01);
+    } else rect(x - 3.5, z - 3.5, x + 3.5, z + 3.5, ASPHALT, 0.012);
+    for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+      const open = dirs.some(d => d[0] === dx && d[1] === dz);
+      // u goes out from the middle, v goes across
+      const piece = (u0, u1, v0, v1, color, y) => {
+        const p = (u, v) => [x + dx * u - dz * v, z + dz * u + dx * v];
+        quad(p(u0, v0), p(u1, v0), p(u1, v1), p(u0, v1), color, y);
+      };
+      if (open) {
+        piece(3.5, 5.5, -3.5, 3.5, ASPHALT, 0.014);
+        [-1, 1].forEach(s => piece(3.5, 5.5, Math.min(s * 3.5, s * 5.5), Math.max(s * 3.5, s * 5.5), WALK, 0.024));
+        if (dirs.length > 2) for (let v = -3.1; v < 3; v += 1) piece(3.7, 5.2, v, v + 0.5, WHITE, 0.026);
+      } else if (dirs.length > 1) piece(3.5, 5.5, -3.5, 3.5, WALK, 0.024);
+    }
+  }
+
+  const spawnNode = nodes.reduce((a, b) => Math.hypot(b.x, b.z) < Math.hypot(a.x, a.z) ? b : a);
+  const spawn = new THREE.Vector3(spawnNode.x, 0, spawnNode.z);
+  const nearSpawn = (x, z, r = 8) => Math.hypot(x - spawn.x, z - spawn.z) < r;
+
+  function tree(x, z, scale = between(0.85, 1.25)) {
+    const type = Math.floor(random() * 4);
+    place(props.trees[type], x, z, between(0, 6), scale);
+    const trunk = 0.27 * scale;
+    block(x - trunk, 0, z - trunk, x + trunk, 2.4 * scale, z + trunk);
+    const r = (type === 3 ? 0.9 : 1.4) * scale;
+    block(x - r, 2.4 * scale, z - r, x + r, (type === 3 ? 4.6 : 4.8) * scale, z + r);
+  }
+  function parkCar(x, z, yaw) {
+    if (nearSpawn(x, z, 9) || cars.some(c => Math.hypot(c.x - x, c.z - z) < 5)) return;
+    cars.push({ x, z });
+    place(pick(props.cars), x, z, yaw);
+    blockTurned(x, z, yaw, 1.9, 4.5, 0, 1.05);
+    blockTurned(x - Math.sin(yaw) * -0.3, z - Math.cos(yaw) * -0.3, yaw, 1.7, 2, 1.05, 1.65);
+  }
+  // put a prop down with a matching solid box
+  function item(name, x, z, yaw, width, depth, height) {
+    place(props[name], x, z, yaw);
+    if (height) blockTurned(x, z, yaw + Math.PI / 2, depth, width, 0, height);
+  }
+  function wild(x0, z0, x1, z1, amount) {
+    const area = (x1 - x0) * (z1 - z0);
+    for (let k = 0; k < area * amount; k++)
+      place(props.grass, between(x0, x1), between(z0, z1), between(0, 6), between(0.6, 1.5), 'small');
+  }
+
+  // ----- house plots, alleys and the future supermarket -----
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+    const x0 = xs[i], x1 = xs[i + 1], z0 = zs[j], z1 = zs[j + 1];
+    if (i === market.i && j === market.j) {
+      const l = x0 + 8, r = x1 - 8, t = z0 + 8, b = z1 - 8;
+      strip(l, t, r, b, 0x45464a, 0.01);
+      // empty concrete pad for the gas station, faded parking for the store
+      strip(l + 3, t + 3, l + 19, t + 16, 0x77756f, 0.016);
+      for (let x = l + 4; x < r - 4; x += 3) strip(x, b - 14, x + 0.12, b - 9, 0x8f8c82, 0.018);
+      for (let k = 0; k < 30; k++) blob(between(l + 2, r - 2), between(t + 2, b - 2), between(0.3, 1.6), pick([0x3a3b3f, 0x55513f, 0x4c5236]), 0.02);
+      for (let x = l + 1.5; x < r; x += 3) {
+        if (random() < 0.65) item('chain', x, t - 0.5, 0, 3, 0.2, 2);
+        if (random() < 0.25) item('barrier', x, b + 1, between(-0.2, 0.2), 2.2, 0.7, 0.85);
+      }
+      for (let k = 0; k < 7; k++) parkCar(between(l + 5, r - 5), between(b - 14, b - 3), between(-0.4, 0.4));
+      for (let k = 0; k < 9; k++) item('cart', between(l + 2, r - 2), between(t + 18, b - 2), between(0, 6), 0.7, 1, 1);
+      for (let k = 0; k < 4; k++) item('dumpster', r - 2 - k * 2.6, t + 2, between(-0.15, 0.15), 2.2, 1.3, 1.4);
+      [[l + 2, t + 2], [r - 2, t + 12], [l + 2, b - 2], [r - 2, b - 2]].forEach(([x, z]) => {
+        item('lamp', x, z, between(0, 6), 0.4, 0.4, 5);
+      });
+      for (let k = 0; k < 40; k++) place(props.litter, between(l, r), between(t, b), between(0, 6), 1, 'small');
+      for (let k = 0; k < 160; k++) {
+        const along = random() < 0.5, edge = random() < 0.5;
+        place(props.grass, along ? between(l, r) : (edge ? l : r) + between(-1, 1),
+          along ? (edge ? t : b) + between(-1, 1) : between(t, b), between(0, 6), between(0.6, 1.3), 'small');
+      }
+      continue;
+    }
+
+    // houses face whichever pair of streets exists
+    const ns = [hasRoad(i, j, i + 1, j), hasRoad(i, j + 1, i + 1, j + 1)];
+    const we = [hasRoad(i, j, i, j + 1), hasRoad(i + 1, j, i + 1, j + 1)];
+    const alongX = ns.filter(Boolean).length >= we.filter(Boolean).length;
+    const roads = alongX ? ns : we;
+    const u0 = alongX ? x0 : z0, u1 = alongX ? x1 : z1, v0 = alongX ? z0 : x0, v1 = alongX ? z1 : x1;
+    const world = (u, v) => alongX ? [u, v] : [v, u];
+    const plate = (ua, va, ub, vb, color, y) => {
+      const [ax, az] = world(ua, va), [bx, bz] = world(ub, vb);
+      strip(Math.min(ax, bx), Math.min(az, bz), Math.max(ax, bx), Math.max(az, bz), color, y);
+    };
+    // gravel alley through the middle
+    const middle = (v0 + v1) / 2;
+    plate(u0 + 5.5, middle - 1.6, u1 - 5.5, middle + 1.6, 0x5c554a, 0.008);
+    for (let u = u0 + 12; u < u1 - 11; u += between(3, 6)) {
+      const [x, z] = world(u, middle + (random() < 0.5 ? -1.1 : 1.1));
+      const yaw = alongX ? 0 : Math.PI / 2;
+      const roll = random();
+      if (roll < 0.2) item('dumpster', x, z, yaw, 2.2, 1.3, 1.4);
+      else if (roll < 0.45) item('can', x, z, 0, 0.7, 0.7, 1);
+      else if (roll < 0.6) { item('pallet', x, z, between(0, 3), 1.2, 1.2, 0.2); if (random() < 0.5) place(props.pallet, x, z, between(0, 3), 1, 'big', 0.2); }
+      else if (roll < 0.7) item('crate', x, z, between(0, 3), 0.9, 0.9, 0.9);
+      else if (roll < 0.78) item('barrel', x, z, 0, 0.66, 0.66, 0.95);
+      else place(props.litter, x, z, between(0, 6), 1, 'small');
+    }
+
+    roads.forEach((road, sideIndex) => {
+      const sign = sideIndex ? -1 : 1, edge = sideIndex ? v1 : v0;
+      const count = Math.floor((u1 - u0 - 22) / 12);
+      const width = (u1 - u0 - 22) / count;
+      for (let k = 0; k < count; k++) {
+        const left = u0 + 11 + k * width, mid = left + width / 2;
+        const at = (du, dv) => world(left + du, edge + sign * dv);
+        const yawOut = alongX ? (sideIndex ? Math.PI : 0) : (sideIndex ? -Math.PI / 2 : Math.PI / 2);
+        const alongYaw = alongX ? 0 : Math.PI / 2;
+        // overgrown lawn
+        plate(left + 0.3, edge + sign * 6, left + width - 0.3, edge + sign * 17, pick([0x4b5530, 0x565a33, 0x5a5236, 0x434f2e]), 0.006);
+        wild(Math.min(...[at(0.5, 7)[0], at(width - 0.5, 16)[0]]), Math.min(at(0.5, 7)[1], at(width - 0.5, 16)[1]),
+          Math.max(at(0.5, 7)[0], at(width - 0.5, 16)[0]), Math.max(at(0.5, 7)[1], at(width - 0.5, 16)[1]), 0.22);
+        if (road) {
+          // driveway, mailbox, and sometimes a car
+          plate(left + 0.8, edge + sign * 5.5, left + 3.8, edge + sign * 14, 0x716e69, 0.018);
+          item('mailbox', ...at(4.5, 6), yawOut, 0.3, 0.55, 1.35);
+          if (random() < 0.45) parkCar(...at(2.3, between(9, 11)), alongYaw + Math.PI / 2 + between(-0.1, 0.1));
+          if (random() < 0.3) item('can', ...at(width - 1, 6.3), 0, 0.7, 0.7, 1);
+        }
+        // broken fences along the sides and back
+        for (let dv = 9; dv < 16; dv += 2) if (random() < 0.6) item('fence', ...at(0.1, dv), alongYaw + Math.PI / 2, 2, 0.14, 1.05);
+        for (let du = 1.2; du < width - 0.8; du += 2) if (random() < 0.55) item('fence', ...at(du, 17.2), alongYaw, 2, 0.14, 1.05);
+        // the house will go here later: keep the middle open
+        const roll = random();
+        if (roll < 0.3) item('garden', ...at(width - 2.2, 15), alongYaw, 2.5, 1.5, 0.22);
+        else if (roll < 0.42) item('picnic', ...at(width - 2.5, 14), between(0, 3), 1.9, 1.6, 0.8);
+        else if (roll < 0.5) item('bench', ...at(width - 2, 8), yawOut, 1.8, 0.6, 0.55);
+        else if (roll < 0.62) { item('tire', ...at(width - 2, 14), 0, 0.9, 0.9, 0.28); place(props.tire, ...at(width - 2.3, 13.4), 0, 1, 'small'); }
+        if (random() < 0.55) tree(...at(between(width - 3, width - 1.2), between(9, 15)));
+        for (let b = 0; b < 3; b++) if (random() < 0.6)
+          place(props.bush, ...at(between(4.5, width - 0.5), pick([7, 16.2]) + between(-0.5, 0.5)), between(0, 6), between(0.7, 1.4));
+        for (let b = 0; b < 3; b++) place(props.litter, ...at(between(0, width), between(2, 16)), between(0, 6), 1, 'small');
+      }
+    });
+
+    // greenery in the strips beside the cross streets
+    for (let k = 0; k < 26; k++) {
+      const u = random() < 0.5 ? between(u0 + 7, u0 + 10) : between(u1 - 10, u1 - 7);
+      const [x, z] = world(u, between(v0 + 8, v1 - 8));
+      if (nearSpawn(x, z)) continue;
+      const roll = random();
+      if (roll < 0.25) tree(x, z);
+      else if (roll < 0.6) place(props.bush, x, z, between(0, 6), between(0.8, 1.5));
+      else if (roll < 0.75) { const s = between(0.5, 1.6); place(props.rock, x, z, between(0, 6), s); block(x - 0.45 * s, 0, z - 0.45 * s, x + 0.45 * s, 0.6 * s, z + 0.45 * s); }
+      else wild(x - 1, z - 1, x + 1, z + 1, 2);
+    }
+    // a side with no street grows wild
+    roads.forEach((road, sideIndex) => {
+      if (road) return;
+      const edge = sideIndex ? v1 : v0, sign = sideIndex ? -1 : 1;
+      for (let u = u0 + 8; u < u1 - 6; u += between(3, 5)) {
+        const [x, z] = world(u, edge + sign * between(-3, 4));
+        tree(x, z);
+        place(props.bush, x + between(-2, 2), z + between(-2, 2), 0, between(0.7, 1.4));
+      }
+    });
+  }
+
+  // ----- streets: lights, stop signs, abandoned cars, cracks -----
+  for (const e of edges) {
+    const a = nodeAt(...e.a), b = nodeAt(...e.b), alongX = a.j === b.j;
+    const start = (alongX ? a.x : a.z) + a.trim, end = (alongX ? b.x : b.z) - b.trim, mid = alongX ? a.z : a.x;
+    const world = (u, v) => alongX ? [u, mid + v] : [mid + v, u];
+    let s = random() < 0.5 ? 1 : -1;
+    for (let u = start + 4; u < end - 2; u += 17, s = -s) {
+      const [x, z] = world(u, s * 5);
+      const yaw = alongX ? (s > 0 ? 0 : Math.PI) : (s > 0 ? Math.PI / 2 : -Math.PI / 2);
+      item('lamp', x, z, yaw, 0.4, 0.4, 5);
+      if (random() < 0.55) lamps.push(new THREE.Vector3(x - Math.sin(yaw) * 1.25, 4.78, z - Math.cos(yaw) * 1.25));
+    }
+    for (let k = 0; k < 2; k++) if (random() < 0.45) {
+      const [x, z] = world(between(start + 3, end - 3), pick([-2.2, 2.2]));
+      parkCar(x, z, (alongX ? Math.PI / 2 : 0) + between(-0.25, 0.25) + (random() < 0.15 ? between(-1, 1) : 0));
+    }
+    for (let k = 0; k < 6; k++) {
+      const [x, z] = world(between(start, end), between(-3, 3));
+      blob(x, z, between(0.25, 0.8), pick([0x26272b, 0x404146, 0x3f4430]), 0.016 + k * 0.0004);
+    }
+    for (let k = 0; k < 14; k++) place(props.grass, ...world(between(start, end), pick([-3.8, 3.8, -5.6, 5.6])), between(0, 6), between(0.4, 0.8), 'small');
+    if (random() < 0.3) {
+      const [x, z] = world(between(start + 4, end - 4), pick([-2.5, 2.5]));
+      if (!nearSpawn(x, z)) {
+        if (random() < 0.5) item('sawhorse', x, z, alongX ? Math.PI / 2 : 0, 1.8, 0.5, 1);
+        else for (let k = 0; k < 4; k++) place(props.cone, x + between(-1, 1), z + between(-1, 1));
+      }
+    }
+  }
+  const stopTexture = canvasTexture(128, 128, g => {
+    g.fillStyle = '#e8e2d8'; g.fillRect(0, 0, 128, 128);
+    g.fillStyle = '#8f2a24';
+    g.beginPath();
+    for (let i = 0; i < 8; i++) { const a = (i + 0.5) / 8 * Math.PI * 2; g.lineTo(64 + Math.cos(a) * 62, 64 + Math.sin(a) * 62); }
+    g.fill();
+    g.fillStyle = '#e8e2d8'; g.font = 'bold 36px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('STOP', 64, 66);
+  });
+  const signFace = new THREE.MeshLambertMaterial({ map: stopTexture }), signShape = new THREE.CircleGeometry(0.42, 8, Math.PI / 8);
+  for (const n of nodes) {
+    if (n.dirs.length < 3) continue;
+    for (const [dx, dz] of n.dirs) {
+      if (random() < 0.4) continue;
+      const x = n.x + dx * 6 - dz * 4.4, z = n.z + dz * 6 + dx * 4.4;
+      item('signpost', x, z, 0, 0.15, 0.15, 2.2);
+      const sign = new THREE.Mesh(signShape, signFace);
+      sign.position.set(x, 2.3, z);
+      sign.rotation.set(0, Math.atan2(dx, dz), between(-0.15, 0.15));
+      const back = new THREE.Mesh(signShape, signFace);
+      back.rotation.y = Math.PI;
+      sign.add(back);
+      chunkAt(x, z).extra.add(sign);
+    }
+  }
+  for (const p of lamps) {
+    const bulb = new THREE.Mesh(box(0.26, 0.05, 0.45), lampGlow);
+    bulb.position.copy(p);
+    chunkAt(p.x, p.z).extra.add(bulb);
+    glow(chunkAt(p.x, p.z).extra, 0xffc870, 1.8, p.x, p.y - 0.1, p.z);
+  }
+
+  // ----- ground patches and the wild edge of town -----
+  for (let k = 0; k < 500; k++) blob(between(-88, 88), between(-88, 88), between(0.8, 3.5),
+    pick([0x4a5531, 0x5a5136, 0x3f4a2c, 0x62593c]), 0.002 + (k % 5) * 0.0004);
+  for (let k = 0; k < 330; k++) {
+    const along = between(-86, 86), out = between(77, 86) * (random() < 0.5 ? 1 : -1);
+    const [x, z] = k % 2 ? [along, out] : [out, along];
+    if (k < 230) tree(x, z, between(1, 1.5));
+    else place(props.bush, x, z, between(0, 6), between(1, 2));
+  }
+  for (let k = 0; k < 1500; k++) place(props.grass, between(-86, 86), pick([-1, 1]) * between(74, 86), between(0, 6), between(0.8, 1.6), 'small');
+  for (let v = -87; v < 88; v += 2) for (const s of [-88, 88]) {
+    place(props.fence, v, s, 0, 1.4);
+    place(props.fence, s, v, Math.PI / 2, 1.4);
+  }
+
+  // build the chunks
+  const list = [...chunks.values()];
+  for (const c of list) {
+    for (const level of ['ground', 'big', 'small']) {
+      if (!c[level].length) continue;
+      const geometry = mergeGeometries(c[level]);
+      c[level].forEach(g => g.dispose());
+      const mesh = new THREE.Mesh(geometry, paint);
+      mesh.receiveShadow = true;
+      mesh.castShadow = level === 'big';
+      c[level + 'Mesh'] = mesh;
+      town.add(mesh);
+      c[level] = null;
+    }
+    town.add(c.extra);
+  }
+  const lights = [0, 1].map(() => {
+    const light = new THREE.PointLight(0xffb866, 14, 12);
+    town.add(light);
+    return light;
+  });
+  town.userData = {
+    seed, spawn, solid, nodes, edges, cars,
+    near: p => buckets.get(Math.floor(p.x / 8) + ',' + Math.floor(p.z / 8)) || [],
+    // hide far away pieces, and move the real lights to the closest street lamps
+    update(me) {
+      for (const c of list) {
+        const d = Math.max(0, Math.hypot(c.x - me.x, c.z - me.z) - 21);
+        if (c.groundMesh) c.groundMesh.visible = d < 75;
+        if (c.bigMesh) c.bigMesh.visible = d < 60;
+        if (c.smallMesh) c.smallMesh.visible = d < 16;
+        c.extra.visible = d < 45;
+      }
+      const closest = [...lamps].sort((a, b) => a.distanceToSquared(me) - b.distanceToSquared(me));
+      lights.forEach((light, i) => {
+        if (closest[i]) light.position.copy(closest[i]).y -= 0.3;
+      });
+    }
+  };
+  scene.add(town);
+  return town;
+}
+
+function removeTown(town) {
+  scene.remove(town);
+  town.traverse(o => {
+    if (o.isMesh && o.material === paint) o.geometry.dispose();
+    if (o.isSprite) o.material.dispose();
+  });
+}
+
+const smallMap = buildMap(20, 40);
+let map = smallMap, town = null;
+// ?seed=123 at the end of the link replays the same neighborhood
+const chosenSeed = Number(new URLSearchParams(globalThis.location?.search || '').get('seed')) || 0;
+function setMap(kind, seed) {
+  const survival = kind === 'survival';
+  if (town) { removeTown(town); town = null; }
+  if (survival) town = buildTown(seed || chosenSeed || 1 + Math.floor(Math.random() * 9999));
+  half = survival ? TOWN_HALF : 20;
+  map = survival ? town : smallMap;
+  smallMap.visible = !survival;
+  plate.scale.set(half / 20, 1, half / 20);
+  plate.material.color.set(survival ? 0x8b8a80 : 0xffffff);
+  grass.repeat.set(half * 0.6, half * 0.6);
+  // darker, quieter evening in the abandoned town
+  scene.fog.color.set(survival ? 0x2e3048 : 0x4a3b63);
+  sky.material.color.set(survival ? 0x7d86b8 : 0xffffff);
+  sun.color.set(survival ? 0xc4cdf0 : 0xffd2a0);
+  sun.intensity = survival ? 1.9 : 2.6;
+}
+
+// Fireflies that float around you
+const flyPoints = Array.from({ length: 90 }, () =>
+  new THREE.Vector3((Math.random() - 0.5) * 24, 0.2 + Math.random() * 2.5, (Math.random() - 0.5) * 24));
+const fireflies = new THREE.Points(new THREE.BufferGeometry().setFromPoints(flyPoints), new THREE.PointsMaterial({
+  map: glowTexture, color: 0xd8ff70, size: 0.12, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+scene.add(fireflies);
+
+// ---------- Sound ----------
+let audio, output, noiseData;
+const clips = { shot: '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4KSIyaN28vlxxvPRqtjfZLosjPLzfW988fcNzlCf4sCnSgaagaZ4ksOnQhGYwKYVAb9Mbwqa1OF0pz2IKsm+JP/7csTpARLBBxZMMNcJ+iGkaPSZ0Qo8EMjMDwuCUuNCKEiygTxJ9LCIIHZahLEsEJLLVIMTZGmbQzC0H4oqrKn/dsaB3MRHRAgVjxEoXHRZB0SRcPoe3EAkF8prDg6K7icC6grEixmXTmAl6TnXD+avRwLuQ2ztfduHKWaEkv0dN7nDviUlXeq/NjYw2MS//7/zxyD8sBVHv/IKABABxjIKXVdJdSgQIqcAoIGaiFAV0bFjgUAQa5OJBVIZUrZWuSl0VNGnABEYVKzIgJk8S4zHkddBsbHqIg0q8+DUmsPRpRCYMmCo9L2RNNk4ks5JI1VEqoltGx0nA2ZATwWkhIa2XFVJQezv+Gv/f+R/6zF0IzI8LzlgMQ0EZqZOpHElhsA8YMKCIlMBCzVXIyVcNYJwx1EZCENBhwqY//twxPEDk90vCg0w2oqOJiCJphsYIRjwoIAYAgwNC0qAuODISBQdWAOGDBxIBA6YC5VgUbQgaVM+8jQklUCIQoHBy9kthgLCClCazJX7FbDc2bSl+qzBmcq8g9/JTFIen4iqSUI5fH6IvEl8xMSS8hXOlxOaRpyctHo+Ps9YFV1j1FzLvL9ndaQ3VN6fDgs0Yv5v////OJ/8Pf/zP//8AkDqVQBPYy4B1khldK3NurIkFLFVmZgRpyC5MCpGp8vWoMpktavHHugV/n+9SltGXXhEEsjivOBGVCSmkJh+KwTABAGD5DLOQ/jTxySSacqVrsskMuZWR4wPGo6GdDOVhIWfqUhlbEh5nGipnY1nQAn5l/T////iIef/L//+n/6gKKoDAAaIBCQyYJeouSgKSVHBF8AF4zVHHP/7csThgw5gsQhsMNLC5LRdgbYXkBCxJKtyPwASKNBAB45flIpgLcmeraYw198pFEqJohByDooHMRA3AaAoNRAKANhpJg/GLEbN3Wq2ZXFUvFIzUKgEE5NGWOTLEHUM6CgEND1jjCgriQzkyw81jjMFBQ+okBST//9AMiQ1/8UQPUxBTUUzLjEwMFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//twxN2DD+Wg7EwwtMIKnZdFhg6YVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVQ==', cock: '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' }, buffers = {};
+function play(name, volume, cutoff) {
+  setupAudio();
+  if (!buffers[name]) return;
+  const source = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  source.buffer = buffers[name];
+  f.type = 'lowpass'; f.frequency.value = cutoff;
+  g.gain.value = volume;
+  source.connect(f).connect(g).connect(output);
+  source.start();
+}
+function setupAudio() {
+  if (!audio) {
+    audio = new AudioContext();
+    output = audio.createDynamicsCompressor();
+    output.connect(audio.destination);
+    noiseData = audio.createBuffer(1, Math.floor(audio.sampleRate), audio.sampleRate);
+    const data = noiseData.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    for (const [name, text] of Object.entries(clips)) {
+      const bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0));
+      audio.decodeAudioData(bytes.buffer).then(b => buffers[name] = b);
+    }
+  }
+  audio.resume();
+}
+addEventListener('click', setupAudio);
+function envelope(node, length, volume, delay, pan) {
+  const t = audio.currentTime + delay, g = audio.createGain(), p = audio.createStereoPanner();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(volume, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + length);
+  p.pan.value = pan;
+  node.connect(g).connect(p).connect(output);
+  node.start(t);
+  node.stop(t + length + 0.02);
+}
+function tone(from, to, length, volume, type = 'sine', delay = 0, pan = 0, muffle = 3000) {
+  setupAudio();
+  const o = audio.createOscillator(), f = audio.createBiquadFilter(), t = audio.currentTime + delay;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + length);
+  f.type = 'lowpass'; f.frequency.value = muffle;
+  o.connect(f);
+  envelope({ connect: n => f.connect(n), start: a => o.start(a), stop: a => o.stop(a) }, length, volume, delay, pan);
+}
+function noise(length, from, to, volume, delay = 0) {
+  setupAudio();
+  const source = audio.createBufferSource(), f = audio.createBiquadFilter(), t = audio.currentTime + delay;
+  source.buffer = noiseData;
+  f.type = 'lowpass';
+  f.frequency.setValueAtTime(from, t);
+  f.frequency.exponentialRampToValueAtTime(to, t + length);
+  source.connect(f);
+  envelope({ connect: n => f.connect(n), start: a => source.start(a), stop: a => source.stop(a) }, length, volume, delay, 0);
+}
+const click = (delay, pitch, volume) => tone(pitch, pitch * 0.6, 0.03, volume, 'square', delay, 0, 1800);
+const sounds = {
+  // gunshot: blast of noise, chest thump, then an echo. Filtered so it isn't piercing.
+  shot: () => play('shot', 0.45, 5500),
+  cock: () => play('cock', 1, 7000),
+  empty: () => click(0, 500, 0.12),
+  eject: () => { click(0, 700, 0.12); noise(0.08, 1500, 500, 0.1, 0.03); },
+  grab: () => { noise(0.1, 900, 300, 0.12); click(0.04, 350, 0.08); },
+  reload: () => { click(0, 400, 0.14); noise(0.06, 2000, 600, 0.15, 0.02); click(0.18, 650, 0.15); noise(0.07, 2500, 700, 0.15, 0.2); },
+  clatter: () => { click(0, 550, 0.08); click(0.07, 400, 0.05); },
+  slap: () => noise(0.07, 600, 150, 0.18),
+  land: () => { tone(90, 40, 0.18, 0.25); noise(0.15, 400, 100, 0.15); },
+  jump: () => noise(0.25, 300, 1200, 0.07),
+  hover: () => click(0, 600, 0.05),
+  select: () => { click(0, 700, 0.12); tone(330, 660, 0.18, 0.12, 'triangle', 0.04); },
+  hit: () => { noise(0.08, 800, 200, 0.2); tone(120, 60, 0.1, 0.15, 'triangle'); },
+  hurt: () => tone(110, 50, 0.3, 0.25, 'triangle'),
+  die: () => tone(180, 40, 0.7, 0.2, 'sawtooth', 0, 0, 600),
+  growl: (volume, pan) => {
+    const pitch = 70 + Math.random() * 40;
+    tone(pitch, pitch * 1.3, 0.3, volume, 'sawtooth', 0, pan, 500);
+    tone(pitch * 1.28, pitch * 0.7, 0.5, volume, 'sawtooth', 0.25, pan, 450);
+  }
+};
+
+// ---------- Gorilla hands ----------
+const fur = mat(0x26211f, { roughness: 1 }), skin = mat(0x6b5a52), metal = mat(0x4a505c, { metalness: 0.6, roughness: 0.35 });
+const wood = mat(0x7a4a24), brass = mat(0xd4a53a, { metalness: 0.7, roughness: 0.3 });
+function finger(parent, x, y, z, side) {
+  const base = new THREE.Group(), tip = new THREE.Group();
+  base.position.set(x, y, z);
+  tip.position.z = -0.045;
+  part(base, capsule(0.014, 0.03), skin, 0, 0, -0.022).rotation.x = Math.PI / 2;
+  part(tip, capsule(0.013, 0.025), skin, 0, 0, -0.018).rotation.x = Math.PI / 2;
+  base.add(tip);
+  parent.add(base);
+  return { curl(amount) { base.rotation.y = side * amount; tip.rotation.y = side * amount * 1.2; } };
+}
+function gorillaHand(side) {
+  const group = new THREE.Group();
+  // Compact palm with softly rounded knuckle pads and a clear thumb silhouette.
+  part(group, new THREE.BoxGeometry(0.105, 0.125, 0.105, 2, 2, 2), fur, side * 0.035, 0, 0.02);
+  part(group, new THREE.IcosahedronGeometry(0.052, 1), fur, side * 0.035, -0.005, -0.015);
+  const fingers = [0.043, 0.014, -0.015, -0.044].map((y, i) => {
+    const f = finger(group, side * 0.03, y, -0.035, side);
+    return f;
+  });
+  const thumb = part(group, new THREE.CapsuleGeometry(0.018, 0.065, 4, 7), skin,
+    -side * 0.055, 0.045, -0.005);
+  thumb.rotation.z = side * -0.78;
+  part(group, new THREE.IcosahedronGeometry(0.025, 1), skin, -side * 0.082, 0.012, -0.028);
+  return { group, fingers };
+}
+
+// ---------- Pistol and magazines ----------
+function magazine() {
+  const g = new THREE.Group();
+  part(g, box(0.024, 0.1, 0.034), metal, 0, 0, 0);
+  part(g, box(0.02, 0.014, 0.028), brass, 0, 0.055, 0);
+  part(g, box(0.03, 0.012, 0.04), brass, 0, -0.055, 0);
+  return g;
+}
+const gun = new THREE.Group();
+const slide = new THREE.Group();
+gun.add(slide);
+const polymer = mat(0x3b3d40, { roughness: 0.75 }), gripTexture = mat(0x222325, { roughness: 1 });
+const slideSteel = mat(0x191a1d, { metalness: 0.55, roughness: 0.38 }), silver = mat(0x8c9096, { metalness: 0.8, roughness: 0.3 });
+const black = mat(0x050505);
+// cut a side outline and give it thickness; points are [front-back, up-down]
+function outline(parent, material, points, width) {
+  const shape = new THREE.Shape(points.map(([z, y]) => new THREE.Vector2(z, y)));
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: width, bevelEnabled: true, bevelSize: 0.0015, bevelThickness: 0.0015, bevelSegments: 1 });
+  geometry.translate(0, 0, -width / 2);
+  geometry.rotateY(-Math.PI / 2);
+  return part(parent, geometry, material, 0, 0, 0);
+}
+outline(gun, polymer, [[-0.19, 0.028], [0.045, 0.028], [0.058, 0.019], [0.033, 0.002], [0.055, -0.087],
+  [0.002, -0.093], [-0.012, -0.035], [-0.018, 0.002], [-0.095, 0.004], [-0.19, 0.01]], 0.03);
+outline(gun, gripTexture, [[0.022, -0.005], [0.043, -0.08], [0.008, -0.083], [-0.006, -0.012]], 0.035);
+outline(gun, polymer, [[-0.082, 0.008], [-0.074, 0.008], [-0.068, -0.022], [-0.008, -0.026],
+  [-0.008, -0.034], [-0.072, -0.031]], 0.014);
+[-0.175, -0.155, -0.135, -0.115].forEach(z => part(gun, box(0.028, 0.006, 0.01), polymer, 0, 0.005, z));
+outline(slide, slideSteel, [[-0.195, 0.03], [0.045, 0.03], [0.045, 0.064], [0.032, 0.069],
+  [-0.178, 0.069], [-0.195, 0.055]], 0.033);
+[0.006, 0.015, 0.024, 0.033, -0.135, -0.147, -0.159, -0.171].forEach(z =>
+  part(slide, box(0.039, 0.027, 0.0035), black, 0, 0.048, z).rotation.x = 0.3);
+part(slide, box(0.037, 0.018, 0.045), silver, 0, 0.061, -0.065);
+part(slide, box(0.006, 0.011, 0.012), silver, 0, 0.076, -0.175);
+[-0.008, 0.008].forEach(x => part(slide, box(0.007, 0.012, 0.014), slideSteel, x, 0.076, 0.028));
+part(slide, new THREE.CylinderGeometry(0.008, 0.008, 0.006, 12), black, 0, 0.049, -0.196).rotation.x = Math.PI / 2;
+const trigger = part(gun, box(0.007, 0.028, 0.008), slideSteel, 0, -0.008, -0.043);
+const gunMag = magazine();
+gunMag.scale.set(0.9, 0.5, 0.9);
+gunMag.position.set(0, -0.072, 0.02);
+gun.add(gunMag);
+const looseMags = [];
+
+// Spiky muzzle flash
+const star = canvasTexture(256, 256, g => {
+  [['#ff6a00', 126], ['#ffc21a', 92], ['#fffbe0', 52]].forEach(([color, r]) => {
+    g.fillStyle = color; g.beginPath();
+    for (let i = 0; i < 22; i++) {
+      const a = i / 22 * Math.PI * 2, d = i % 2 ? r * 0.35 : r * (0.6 + Math.random() * 0.4);
+      g.lineTo(128 + Math.cos(a) * d, 128 + Math.sin(a) * d);
+    }
+    g.fill();
+  });
+});
+const fire = new THREE.MeshBasicMaterial({ map: star, transparent: true, side: THREE.DoubleSide,
+  blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, fog: false });
+const flash = new THREE.Group();
+flash.position.set(0, 0.049, -0.205);
+const burstPlane = new THREE.PlaneGeometry(0.17, 0.17), flamePlane = new THREE.PlaneGeometry(0.2, 0.09);
+flash.add(new THREE.Mesh(burstPlane, fire));
+[0, Math.PI / 2].forEach(roll => {
+  const holderGroup = new THREE.Group(), flame = new THREE.Mesh(flamePlane, fire);
+  flame.rotation.y = Math.PI / 2;
+  flame.position.z = -0.08;
+  holderGroup.rotation.z = roll;
+  holderGroup.add(flame);
+  flash.add(holderGroup);
+});
+gun.add(flash);
+flash.visible = false;
+const flashLight = new THREE.PointLight(0xffb84d, 0, 6);
+flashLight.position.set(0, 0.06, -0.25);
+gun.add(flashLight);
+
+// ---------- Controllers ----------
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  const aim = renderer.xr.getController(i);
+  rig.add(grip, aim);
+  const mesh = new THREE.Group();
+  const arm = part(scene, new THREE.CylinderGeometry(0.05, 0.075, 1, 10), fur, 0, 0, 0);
+  arm.visible = false;
+  const handSpace = renderer.xr.getHand(i);
+  rig.add(handSpace);
+  const hand = { grip, aim, handSpace, mesh, arm, model: null, tracked: false, controllerConnected: false, side: i ? 1 : -1, pad: null, triggerDown: false,
+    gripped: false, button: false, mag: null, velocity: new THREE.Vector3(), last: null, anchor: null, connected: false };
+  scene.add(mesh);
+  grip.addEventListener('connected', e => {
+    hand.side = e.data.handedness === 'left' ? -1 : 1;
+    hand.controllerConnected = true;
+    hand.connected = true;
+    hand.pad = e.data.gamepad;
+    if (holder === hand) dropGun();
+    mesh.clear();
+    hand.mag = null;
+    hand.model = gorillaHand(hand.side);
+    mesh.add(hand.model.group);
+    hand.connected = true;
+  });
+  grip.addEventListener('disconnected', () => {
+    if (holder === hand) dropGun();
+    removeMag(hand);
+    hand.controllerConnected = false;
+    hand.connected = hand.tracked;
+    hand.anchor = hand.last = null;
+    mesh.visible = arm.visible = hand.connected;
+  });
+  handSpace.addEventListener('connected', e => {
+    hand.tracked = !!e.data.hand;
+    hand.side = e.data.handedness === 'left' ? -1 : 1;
+    hand.connected = hand.tracked || hand.controllerConnected;
+    if (hand.tracked && !hand.model) {
+      mesh.clear();
+      hand.model = gorillaHand(hand.side);
+      mesh.add(hand.model.group);
+    }
+  });
+  handSpace.addEventListener('disconnected', () => {
+    hand.tracked = false;
+    hand.connected = hand.controllerConnected;
+    hand.anchor = hand.last = null;
+    mesh.visible = arm.visible = hand.connected;
+  });
+  return hand;
+});
+function removeMag(hand) {
+  if (hand.mag) hand.mesh.remove(hand.mag);
+  hand.mag = null;
+}
+const buzz = (hand, power, ms) => hand.pad?.hapticActuators?.[0]?.pulse(power, ms);
+
+// Gorilla body and the ammo pouch on your left side
+const body = new THREE.Group();
+part(body, ball(0.15), fur, 0, -0.36, 0.13).scale.set(1.3, 1.05, 0.85);
+part(body, ball(0.1), skin, 0, -0.36, 0.03).scale.set(1.2, 1, 0.45);
+scene.add(body);
+const pouch = new THREE.Group();
+part(pouch, box(0.11, 0.08, 0.07), wood, 0, -0.03, 0);
+[-0.03, 0.03].forEach(x => { const m = magazine(); m.position.set(x, 0.02, 0); pouch.add(m); });
+scene.add(pouch);
+
+// ---------- Player state and screen UI ----------
+let health = 100, ammo = MAG_SIZE, kills = 0, deadTime = 0, started = false, hurtTime = 0, recoil = 0;
+let hunger = 100, thirst = 100, needsTick = 0;
+let chambered = true, locked = false, kick = 0, bloodTime = 0, wasTouching = false;
+let mode = 'menu', hasMag = true, menuPlaced = false, menuWait = 0.3, hovered = null;
+let paused = false, pausePlaced = false, pausePage = 'players', pauseToggleWasDown = false;
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 512; hudCanvas.height = 220;
+const g2d = hudCanvas.getContext('2d');
+const hudTexture = new THREE.CanvasTexture(hudCanvas);
+hudTexture.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.206), new THREE.MeshBasicMaterial({
+  map: hudTexture, transparent: true, depthTest: false, toneMapped: false, fog: false }));
+hud.position.set(0, -0.27, -0.75);
+hud.renderOrder = 10;
+camera.add(hud);
+const hurtScreen = new THREE.Mesh(ball(0.3), new THREE.MeshBasicMaterial({
+  color: 0xaa0000, side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, fog: false }));
+hurtScreen.renderOrder = 9;
+camera.add(hurtScreen);
+
+let shown = '';
+function drawHud() {
+  const message = deadTime > 0 ? 'YOU DIED  -  respawning...' :
+    !started ? 'Pick up the gun to begin' :
+    !hasMag ? 'Grab a mag at your left hip' :
+    ammo === 0 ? 'Press A / X to drop the mag' :
+    !chambered ? 'Hold grip on the slide and pull back' :
+    mode !== 'survival' ? 'Kills: ' + kills :
+    netStatus === 'online' ? 'Online - players: ' + (others.size + 1) :
+    netStatus === 'offline' ? 'Offline - playing solo' : 'Finding a match...';
+  const key = [Math.ceil(health), Math.ceil(hunger), Math.ceil(thirst), ammo, message, mode, chambered].join();
+  if (key === shown) return;
+  shown = key;
+  g2d.clearRect(0, 0, 512, 220);
+  g2d.fillStyle = 'rgba(8,10,17,0.82)'; g2d.fillRect(0, 0, 512, 220);
+
+  const bar = (label, y, value, color) => {
+    g2d.textAlign = 'left'; g2d.fillStyle = '#fff'; g2d.font = 'bold 22px sans-serif';
+    g2d.fillText(label, 18, y + 22);
+    g2d.fillStyle = '#252833'; g2d.fillRect(130, y, 300, 24);
+    g2d.fillStyle = color; g2d.fillRect(134, y + 4, 292 * Math.max(0, value) / 100, 16);
+    g2d.strokeStyle = '#707783'; g2d.lineWidth = 3; g2d.strokeRect(130, y, 300, 24);
+    g2d.textAlign = 'right'; g2d.fillStyle = '#fff'; g2d.font = 'bold 20px sans-serif';
+    g2d.fillText(Math.ceil(value) + '%', 496, y + 21);
+  };
+  bar('HEALTH', 12, health, health > 35 ? '#ed3030' : '#ff6b32');
+  bar('HUNGER', 48, hunger, '#f5a623');
+  bar('THIRST', 84, thirst, '#2196f3');
+
+  g2d.textAlign = 'left'; g2d.fillStyle = '#fff'; g2d.font = 'bold 20px sans-serif';
+  g2d.fillText(message, 18, 145);
+  if (mode !== 'survival') {
+    g2d.textAlign = 'right'; g2d.fillText(ammo + ' / ' + MAG_SIZE, 496, 183);
+    for (let i = 0; i < MAG_SIZE; i++) {
+      g2d.fillStyle = i < ammo ? '#ffca3a' : '#444';
+      g2d.fillRect(340 + i * 18, 190, 12, 18);
+    }
+  } else {
+    g2d.textAlign = 'center'; g2d.fillStyle = '#dce8ff'; g2d.font = '18px sans-serif';
+    g2d.fillText('Find food and drinks around the map', 256, 190);
+  }
+  hudTexture.needsUpdate = true;
+}
+
+
+// ---------- Random survival food and drink pickups ----------
+const worldPickups = [];
+const foodKinds = ['apple','banana','orange','watermelon','bread','burger','pizza','soda','water','juice','chips','cookie'];
+function pickupMaterial(color, roughness=0.9) {
+  return new THREE.MeshStandardMaterial({color, roughness, flatShading:true});
+}
+function makePickupModel(kind) {
+  const group = new THREE.Group();
+  const add = (geo, material, x=0, y=0, z=0, scale=null) => {
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.position.set(x,y,z);
+    if (scale) mesh.scale.set(...scale);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    group.add(mesh); return mesh;
+  };
+  const red=pickupMaterial(0xd92732), green=pickupMaterial(0x31964b), yellow=pickupMaterial(0xf0c52d),
+    orange=pickupMaterial(0xf18419), brown=pickupMaterial(0x9b572b), tan=pickupMaterial(0xe7bd82),
+    blue=pickupMaterial(0x258bd6), white=pickupMaterial(0xe9edf2), dark=pickupMaterial(0x4a3025),
+    silver=pickupMaterial(0x9ba5b3,0.45);
+  const sphere=(r,detail=1)=>new THREE.IcosahedronGeometry(r,detail);
+  if (kind==='apple') {
+    add(sphere(0.16,1),red,0,0.16,0,[1,0.9,1]);
+    add(new THREE.CylinderGeometry(0.012,0.016,0.09,6),brown,0,0.32,0);
+    add(new THREE.IcosahedronGeometry(0.075,0),green,0.07,0.31,0,[1.4,0.35,0.7]);
+  } else if (kind==='banana') {
+    const curve=new THREE.TorusGeometry(0.14,0.045,6,12,Math.PI);
+    const m=add(curve,yellow,0,0.13,0); m.rotation.z=Math.PI/2; m.scale.set(1.15,1,0.75);
+  } else if (kind==='orange') {
+    add(sphere(0.16,1),orange,0,0.16,0);
+    add(new THREE.CylinderGeometry(0.012,0.018,0.04,6),green,0,0.31,0);
+  } else if (kind==='watermelon') {
+    add(new THREE.SphereGeometry(0.19,8,6,0,Math.PI*2,0,Math.PI/2),red,0,0.03,0);
+    add(new THREE.TorusGeometry(0.145,0.025,5,10),green,0,0.08,0);
+    for(let i=0;i<4;i++) add(sphere(0.012,0),dark,-0.07+i*0.045,0.15+(i%2)*0.025,0.12);
+  } else if (kind==='bread') {
+    add(new THREE.BoxGeometry(0.34,0.23,0.23),tan,0,0.13,0);
+    add(new THREE.BoxGeometry(0.29,0.17,0.02),white,0,0.13,0.125);
+  } else if (kind==='burger') {
+    add(new THREE.CylinderGeometry(0.17,0.17,0.09,8),dark,0,0.12,0);
+    add(new THREE.CylinderGeometry(0.17,0.16,0.05,8),green,0,0.19,0);
+    add(new THREE.CylinderGeometry(0.17,0.17,0.05,8),yellow,0,0.24,0);
+    add(new THREE.SphereGeometry(0.17,8,5,0,Math.PI*2,0,Math.PI/2),tan,0,0.27,0);
+  } else if (kind==='pizza') {
+    add(new THREE.CylinderGeometry(0.18,0.18,0.045,3),yellow,0,0.08,0);
+    add(new THREE.CylinderGeometry(0.19,0.19,0.025,3),tan,0,0.11,0);
+    for(const [x,z] of [[-0.04,0.02],[0.06,0.04],[0,-0.06]]) add(sphere(0.025,0),red,x,0.13,z);
+  } else if (['soda','water','juice'].includes(kind)) {
+    const liquid=kind==='water'?blue:kind==='juice'?orange:red;
+    add(new THREE.CylinderGeometry(0.09,0.09,0.28,8),liquid,0,0.18,0);
+    add(new THREE.CylinderGeometry(0.045,0.06,0.07,8),liquid,0,0.355,0);
+    add(new THREE.CylinderGeometry(0.05,0.05,0.025,8),kind==='water'?blue:silver,0,0.4,0);
+    add(new THREE.BoxGeometry(0.12,0.07,0.012),white,0,0.18,0.091);
+  } else if (kind==='chips') {
+    add(new THREE.BoxGeometry(0.25,0.28,0.11),red,0,0.15,0);
+    add(new THREE.BoxGeometry(0.15,0.07,0.015),yellow,0,0.12,0.065);
+  } else if (kind==='cookie') {
+    add(new THREE.CylinderGeometry(0.16,0.16,0.055,9),tan,0,0.08,0);
+    for(let i=0;i<5;i++) add(sphere(0.018,0),dark,Math.cos(i*1.25)*0.09,0.11,Math.sin(i*1.25)*0.09);
+  }
+  // Fine low-poly accents make each pickup easier to recognize at VR distance.
+  if (kind==='apple' || kind==='orange') {
+    for(let i=0;i<5;i++) {
+      const a=i*Math.PI*2/5;
+      add(sphere(0.012,0), kind==='apple'?dark:yellow, Math.cos(a)*0.105, 0.19+Math.sin(a)*0.06, 0.105);
+    }
+  }
+  if (['water','soda','juice'].includes(kind)) {
+    const band=add(new THREE.CylinderGeometry(0.092,0.092,0.055,8),white,0,0.2,0);
+    band.material=white;
+    add(new THREE.BoxGeometry(0.012,0.045,0.014),kind==='water'?blue:orange,0.035,0.2,0.096);
+  }
+  group.userData.kind=kind;
+  return group;
+}
+function clearWorldPickups() {
+  while(worldPickups.length) scene.remove(worldPickups.pop().group);
+}
+function spawnWorldPickups() {
+  clearWorldPickups();
+  if(mode!=='survival') return;
+  const count=22;
+  for(let i=0;i<count;i++) {
+    const kind=foodKinds[Math.floor(Math.random()*foodKinds.length)];
+    const group=makePickupModel(kind);
+    let x=0,z=0;
+    for(let attempt=0;attempt<12;attempt++) {
+      x=(Math.random()-0.5)*(half*1.55);
+      z=(Math.random()-0.5)*(half*1.55);
+      if(Math.hypot(x,z)>5) break;
+    }
+    group.position.set(x,0.12,z);
+    group.rotation.y=Math.random()*Math.PI*2;
+    scene.add(group);
+    worldPickups.push({group,kind,phase:Math.random()*Math.PI*2});
+  }
+}
+function updateWorldPickups(dt, player) {
+  if(mode!=='survival') return;
+  needsTick+=dt;
+  if(needsTick>=1) {
+    needsTick=0;
+    hunger=Math.max(0,hunger-0.13);
+    thirst=Math.max(0,thirst-0.2);
+    if(hunger<=0 || thirst<=0) health=Math.max(0,health-1);
+  }
+  for(let i=worldPickups.length-1;i>=0;i--) {
+    const item=worldPickups[i];
+    item.group.position.y=0.13+Math.sin(performance.now()/420+item.phase)*0.035;
+    item.group.rotation.y+=dt*0.45;
+    const dx=item.group.position.x-player.x, dz=item.group.position.z-player.z;
+    if(dx*dx+dz*dz<0.72*0.72 && Math.abs(player.y-item.group.position.y)<2.2) {
+      if(['soda','water','juice'].includes(item.kind)) thirst=Math.min(100,thirst+(item.kind==='water'?38:30));
+      else hunger=Math.min(100,hunger+(item.kind==='burger'?38:item.kind==='bread'?28:22));
+      scene.remove(item.group);
+      worldPickups.splice(i,1);
+      sounds.select();
+    }
+  }
+  if(worldPickups.length===0) spawnWorldPickups();
+}
+
+// ---------- Effects ----------
+const effects = [];
+const bitShape = box(0.05, 0.05, 0.05);
+const goo = mat(0x6fae2f), spark = new THREE.MeshBasicMaterial({ color: 0xffd27a });
+function addEffect(object, life, speed) {
+  scene.add(object);
+  effects.push({ object, life, speed });
+}
+function burst(position, material, count) {
+  for (let i = 0; i < count && effects.length < 80; i++) {
+    const bit = new THREE.Mesh(bitShape, material);
+    bit.position.copy(position);
+    addEffect(bit, 0.5, new THREE.Vector3().randomDirection().multiplyScalar(2.5));
+  }
+}
+
+// ---------- Blood ----------
+const blood = new THREE.MeshBasicMaterial({ color: 0x9c0d0d }), darkBlood = mat(0x4a0505);
+const splatShape = new THREE.PlaneGeometry(0.12, 0.12), splats = [];
+function bleed(point, direction, count) {
+  for (let i = 0; i < count && effects.length < 140; i++) {
+    const drop = new THREE.Mesh(bitShape, blood);
+    drop.position.copy(point);
+    drop.scale.setScalar(0.4 + Math.random() * 0.6);
+    addEffect(drop, 0.9, new THREE.Vector3().randomDirection().multiplyScalar(1.3).addScaledVector(direction, 1.5));
+    effects[effects.length - 1].stains = true;
+  }
+}
+function stain(position) {
+  const splat = new THREE.Mesh(splatShape, darkBlood);
+  splat.rotation.set(-Math.PI / 2, 0, Math.random() * 6);
+  splat.position.set(position.x, 0.004 + Math.random() * 0.004, position.z);
+  splat.scale.setScalar(0.5 + Math.random());
+  splat.receiveShadow = true;
+  scene.add(splat);
+  splats.push(splat);
+  if (splats.length > 60) scene.remove(splats.shift());
+}
+// blood on your screen when you get hit
+const screenBlood = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.1), new THREE.MeshBasicMaterial({
+  transparent: true, opacity: 0, depthTest: false, fog: false, toneMapped: false,
+  map: canvasTexture(256, 256, g => {
+    for (let i = 0; i < 140; i++) {
+      const a = Math.random() * Math.PI * 2, d = 75 + Math.random() * 55, size = 4 + Math.random() * 12;
+      g.fillStyle = Math.random() < 0.5 ? '#8a0303' : '#b30d0d';
+      g.fillRect(128 + Math.cos(a) * d, 128 + Math.sin(a) * d, size, size);
+    }
+  })
+}));
+screenBlood.position.z = -0.45;
+screenBlood.renderOrder = 8;
+camera.add(screenBlood);
+
+// ---------- Bullets ----------
+const bulletShape = new THREE.CapsuleGeometry(0.009, 0.03, 3, 8), tracers = [];
+bulletShape.rotateX(Math.PI / 2);
+const gold = new THREE.MeshBasicMaterial({ color: 0xffc83a, toneMapped: false, fog: false });
+const trailColor = new THREE.MeshBasicMaterial({ color: 0xffa81f, transparent: true, opacity: 0.8,
+  blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+function fireBullet(from, to) {
+  const bullet = new THREE.Mesh(bulletShape, gold), trail = new THREE.Mesh(unit, trailColor);
+  const direction = to.clone().sub(from), length = direction.length();
+  direction.normalize();
+  bullet.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction);
+  trail.quaternion.copy(bullet.quaternion);
+  bullet.position.copy(from);
+  trail.scale.set(0, 0, 0);
+  scene.add(bullet, trail);
+  tracers.push({ bullet, trail, from: from.clone(), direction, length, travelled: 0 });
+}
+function updateTracers(dt) {
+  for (let i = tracers.length - 1; i >= 0; i--) {
+    const t = tracers[i];
+    t.travelled += 45 * dt;
+    const d = Math.min(t.travelled, t.length), tail = Math.min(d, 4);
+    t.bullet.position.copy(t.from).addScaledVector(t.direction, d);
+    t.trail.position.copy(t.from).addScaledVector(t.direction, d - tail / 2);
+    t.trail.scale.set(0.006, 0.006, tail);
+    if (t.travelled > t.length + 2) { scene.remove(t.bullet, t.trail); tracers.splice(i, 1); }
+  }
+}
+
+// ---------- Zombies ----------
+const zombies = [];
+let spawnTimer = 2;
+const greens = ['#5f8f45', '#6fa050', '#7fae5c', '#547f3e'];
+const zSkin = mat(0xffffff, { map: pixels(greens) });
+const zWound = mat(0xffffff, { map: pixels(greens, g => {
+  g.fillStyle = '#7c1414'; g.fillRect(2, 6, 8, 4); g.fillRect(6, 10, 4, 2);
+}) });
+const zShirt = mat(0xffffff, { map: pixels(['#2c2a38', '#353244', '#23212e'], g => {
+  g.fillStyle = '#7a1010'; g.fillRect(2, 0, 4, 10); g.fillRect(12, 2, 2, 8);
+  g.fillStyle = '#8a8f86'; g.fillRect(6, 4, 4, 12);
+}) });
+const zPants = mat(0xffffff, { map: pixels(['#1c1b2b', '#252338']) });
+const zFace = mat(0xffffff, { map: pixels(greens, g => {
+  g.fillStyle = '#101008'; g.fillRect(2, 4, 5, 5); g.fillRect(9, 4, 5, 5);
+  g.fillStyle = '#7c1414'; g.fillRect(2, 10, 12, 5); g.fillRect(13, 0, 3, 7);
+  g.fillStyle = '#140606'; g.fillRect(6, 11, 5, 3);
+}) });
+const eyeWhite = new THREE.MeshBasicMaterial({ color: 0xfff6c8, toneMapped: false });
+const barShape = new THREE.PlaneGeometry(0.5, 0.07);
+const barBack = new THREE.MeshBasicMaterial({ color: 0x330000, fog: false });
+const barFront = new THREE.MeshBasicMaterial({ color: 0x44ff55, fog: false });
+function slab(parent, material, w, h, d, x, y, z) {
+  const mesh = part(parent, unit, material, x, y, z);
+  mesh.scale.set(w, h, d);
+  return mesh;
+}
+// a block stretched from point a to point b
+function limb(parent, material, a, b, thick) {
+  const line = new THREE.Vector3().subVectors(b, a);
+  const mesh = slab(parent, material, thick, line.length(), thick, 0, 0, 0);
+  mesh.position.copy(a).addScaledVector(line, 0.5);
+  mesh.quaternion.setFromUnitVectors(up, line.normalize());
+}
+
+// Blocky crawling zombie: no legs, big arms
+function spawnZombie() {
+  const me = headWorld();
+  let x, z, tries = 0;
+  do {
+    const a = Math.random() * Math.PI * 2, d = 7 + Math.random() * 4;
+    x = THREE.MathUtils.clamp(me.x + Math.cos(a) * d, -16, 16);
+    z = THREE.MathUtils.clamp(me.z + Math.sin(a) * d, -16, 16);
+  } while (Math.hypot(x - me.x, z - me.z) < 5 && ++tries < 20);
+
+  const group = new THREE.Group();
+  const head = slab(group, [zSkin, zSkin, zSkin, zSkin, zFace, zSkin], 0.34, 0.39, 0.32, 0, 1.22, 0.12);
+  head.userData.head = true;
+  [-0.075, 0.075].forEach(ex => {
+    slab(group, eyeWhite, 0.06, 0.07, 0.02, ex, 1.25, 0.285).userData.head = true;
+    glow(group, 0xfff0a0, 0.14, ex, 1.25, 0.31).raycast = () => {};
+  });
+  slab(group, zSkin, 0.16, 0.1, 0.16, 0, 0.99, 0.08);
+  slab(group, zShirt, 0.56, 0.36, 0.3, 0, 0.8, 0);
+  slab(group, zShirt, 0.4, 0.22, 0.25, 0, 0.53, -0.01);
+  slab(group, zPants, 0.36, 0.12, 0.23, 0, 0.39, -0.02);
+  // Layered clothing panels, collar, belt and simple facial features add readable shape.
+  slab(group, zShirt, 0.19, 0.075, 0.315, 0, 0.965, 0.005);
+  slab(group, zPants, 0.39, 0.045, 0.245, 0, 0.445, 0.005);
+  [-0.105, 0.105].forEach(x => {
+    slab(group, zSkin, 0.045, 0.055, 0.025, x, 1.08, 0.285);
+    slab(group, zFace, 0.025, 0.018, 0.012, x, 1.075, 0.303);
+  });
+  const arms = [-1, 1].map(side => {
+    const arm = new THREE.Group();
+    arm.position.set(side * 0.31, 0.92, 0);
+    const v = (a, b, c) => new THREE.Vector3(side * a, b, c);
+    limb(arm, zShirt, v(-0.05, 0, 0), v(0.12, -0.16, 0.04), 0.17);
+    limb(arm, zWound, v(0.1, -0.14, 0.03), v(0.28, -0.46, 0.08), 0.13);
+    limb(arm, zSkin, v(0.28, -0.46, 0.08), v(0.34, -0.8, 0.34), 0.14);
+    slab(arm, zSkin, 0.17, 0.09, 0.16, side * 0.34, -0.83, 0.39);
+    [-0.06, 0, 0.06].forEach(f => limb(arm, zSkin, v(0.34 + f, -0.83, 0.45), v(0.34 + f * 1.5, -0.9, 0.57), 0.045));
+    group.add(arm);
+    return arm;
+  });
+  group.position.set(x, -1.5, z);
+  scene.add(group);
+
+  const bar = new THREE.Group();
+  const back = new THREE.Mesh(barShape, barBack), front = new THREE.Mesh(barShape, barFront);
+  front.position.z = 0.005;
+  bar.add(back, front);
+  scene.add(bar);
+  zombies.push({ group, arms, bar, front, hp: 100, rise: 0, cooldown: 0.8, lunge: 0,
+    growl: Math.random() * 2, speed: 0.7 + Math.random() * 0.5, walk: Math.random() * 6 });
+}
+
+// growl louder when close, from the side the zombie is on
+function zombieSound(z, me) {
+  const offset = z.group.position.clone().sub(me);
+  const distance = offset.length();
+  offset.applyAxisAngle(up, -headYaw());
+  sounds.growl(Math.min(0.2, 0.5 / (1 + distance)), THREE.MathUtils.clamp(offset.x / 4, -1, 1));
+}
+
+function removeZombie(z) {
+  z.group.children.forEach(c => c.isSprite && c.material.dispose());
+  scene.remove(z.group, z.bar);
+  zombies.splice(zombies.indexOf(z), 1);
+}
+
+function damageZombie(z, hit, direction) {
+  const target = hit.object, amount = target.userData.head ? 100 : target.parent === z.group ? 34 : 22;
+  z.hp = Math.max(0, z.hp - amount);
+  z.front.scale.x = Math.max(0.001, z.hp / 100);
+  z.front.position.x = -0.25 * (1 - z.hp / 100);
+  // blood sprays from exactly where you hit, and leaves a wound there
+  bleed(hit.point, direction, target.userData.head ? 22 : 12);
+  const wound = new THREE.Mesh(bitShape, blood);
+  wound.position.copy(target.parent.worldToLocal(hit.point.clone()));
+  wound.scale.setScalar(1.3);
+  wound.raycast = () => {};
+  target.parent.add(wound);
+  sounds.hit();
+  if (z.hp > 0) return;
+  bleed(z.group.position.clone().setY(0.8), direction, 30);
+  sounds.die();
+  removeZombie(z);
+  kills++;
+  health = Math.min(100, health + 5);
+}
+
+function updateZombies(dt, me) {
+  if (mode !== 'zombies' || !started) return;
+  spawnTimer -= dt;
+  if (spawnTimer <= 0 && zombies.length < Math.min(3 + Math.floor(kills / 5), 6)) {
+    spawnZombie();
+    spawnTimer = 2.5;
+  }
+  for (const z of zombies) {
+    const p = z.group.position;
+    z.growl -= dt;
+    if (z.growl <= 0) { zombieSound(z, me); z.growl = 2.5 + Math.random() * 4; }
+    z.lunge = Math.max(0, z.lunge - dt * 3);
+    if (z.rise < 1) {
+      z.rise = Math.min(1, z.rise + dt);
+      p.y = -1.5 * (1 - z.rise);
+    } else {
+      const dx = me.x - p.x, dz = me.z - p.z, distance = Math.hypot(dx, dz);
+      if (distance > 0.65) {
+        p.x += dx / distance * z.speed * dt;
+        p.z += dz / distance * z.speed * dt;
+        z.walk += dt * 6;
+        p.y = Math.abs(Math.sin(z.walk)) * 0.07;
+      }
+      const moving = distance > 0.65;
+      z.arms.forEach((a, i) => a.rotation.x = -z.lunge * 1.4 - (moving ? Math.max(0, Math.sin(z.walk + i * Math.PI)) * 0.45 : 0));
+      z.cooldown -= dt;
+      if (distance < 0.85 && me.y < 2 && z.cooldown <= 0) {
+        z.cooldown = 1.3;
+        z.lunge = 1;
+        zombieSound(z, me);
+        health = Math.max(0, health - 10);
+        hurtTime = 0.3;
+        bloodTime = 1.6;
+        bleed(me.clone().add(new THREE.Vector3(dx, 0, dz).multiplyScalar(-0.3 / distance)).setY(me.y - 0.2),
+          new THREE.Vector3(-dx / distance, 0.3, -dz / distance), 10);
+        sounds.hurt();
+        hands.forEach(h => buzz(h, 1, 120));
+      }
+      // don't let zombies stand inside each other
+      for (const other of zombies) {
+        if (other === z) continue;
+        const ox = p.x - other.group.position.x, oz = p.z - other.group.position.z;
+        const gap = Math.hypot(ox, oz);
+        if (gap > 0.001 && gap < 0.55) {
+          p.x += ox / gap * (0.55 - gap) * 0.5;
+          p.z += oz / gap * (0.55 - gap) * 0.5;
+        }
+      }
+      const bump = pushOut(new THREE.Vector3(p.x, 0.5, p.z), 0.3);
+      p.x += bump.x; p.z += bump.z;
+      p.x = THREE.MathUtils.clamp(p.x, -19.5, 19.5);
+      p.z = THREE.MathUtils.clamp(p.z, -19.5, 19.5);
+    }
+    z.group.rotation.y = Math.atan2(me.x - p.x, me.z - p.z);
+    z.bar.position.set(p.x, p.y + 1.62, p.z);
+    camera.getWorldQuaternion(z.bar.quaternion);
+  }
+}
+
+// ---------- Shooting ----------
+const ray = new THREE.Raycaster();
+function shoot(hand) {
+  if (!hasMag || ammo <= 0 || !chambered) { sounds.empty(); return; }
+  ammo--;
+  recoil = 1;
+  kick = 1;
+  if (ammo === 0) { chambered = false; locked = true; }
+  flash.rotation.z = Math.random() * 6;
+  sounds.shot();
+  buzz(hand, 0.6, 50);
+  gun.rotation.x = 0;
+  scene.updateMatrixWorld(true);
+  const muzzle = flash.getWorldPosition(new THREE.Vector3());
+  const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(gun.getWorldQuaternion(new THREE.Quaternion()));
+  // start a bit behind the muzzle so point blank shots still count
+  ray.set(muzzle.clone().addScaledVector(direction, -0.2), direction);
+  ray.camera = camera;
+  let hit = ray.intersectObjects(zombies.map(z => z.group), true).find(h => h.object.isMesh);
+  let end = hit ? hit.point : muzzle.clone().addScaledVector(direction, 40);
+  // trees block bullets
+  const point = new THREE.Vector3();
+  for (const solid of map.userData.solid) {
+    if (ray.ray.intersectBox(solid, point) && point.distanceTo(ray.ray.origin) < end.distanceTo(ray.ray.origin)) {
+      end = point.clone();
+      hit = null;
+    }
+  }
+  fireBullet(muzzle, end);
+  if (mode === 'survival') sendShot(muzzle, end);
+  burst(muzzle, spark, 4);
+  if (hit) {
+    const zombie = zombies.find(z => { let o = hit.object; while (o && o !== z.group) o = o.parent; return o; });
+    if (zombie) damageZombie(zombie, hit, direction);
+  }
+}
+
+// ---------- Pistol physics ----------
+const gunPoints = [[0, 0.082, -0.19], [0, 0.01, -0.19], [0, 0.082, 0.04], [0, -0.1, 0.05], [0, -0.1, 0]]
+  .flatMap(([x, y, z]) => [-0.018, 0.018].map(dx => new THREE.Vector3(x + dx, y, z)));
+const gunVelocity = new THREE.Vector3(), gunSpin = new THREE.Vector3();
+const onPlate = p => Math.abs(p.x) < half && Math.abs(p.z) < half;
+let holder = null;
+
+function resetGun() {
+  holder = null;
+  scene.add(gun);
+  const front = new THREE.Vector3(0.2, 0, -0.45).applyAxisAngle(up, headYaw()).add(headWorld());
+  gun.position.set(front.x, 0.02, front.z);
+  gun.rotation.set(0, 0, Math.PI / 2, 'YXZ');
+  gunVelocity.set(0, 0, 0);
+  gunSpin.set(0, 0, 0);
+}
+function pickUp(hand) {
+  holder = hand;
+  hand.mesh.add(gun);
+  gun.position.set(0, 0, 0);
+  gun.rotation.set(0, 0, 0);
+  recoil = 0;
+  if (!started) sounds.select();
+  else sounds.grab();
+  started = true;
+}
+
+function dropGun() {
+  if (!holder) return;
+  flash.visible = false;
+  flashLight.intensity = 0;
+  scene.attach(gun);
+  gunVelocity.copy(holder.velocity).clampLength(0, 8);
+  gunSpin.set(-gunVelocity.length(), 0, 0).applyQuaternion(gun.quaternion);
+  holder = null;
+}
+
+function gunPhysics(dt) {
+  if (holder) return;
+  gunVelocity.y -= GRAVITY * dt;
+  gun.position.addScaledVector(gunVelocity, dt);
+  const spin = gunSpin.length();
+  if (spin > 0.01) gun.quaternion.premultiply(
+    new THREE.Quaternion().setFromAxisAngle(gunSpin.clone().divideScalar(spin), spin * dt));
+  const lowest = Math.min(...gunPoints.map(p => p.clone().applyQuaternion(gun.quaternion).y));
+  const bottom = gun.position.y + lowest;
+  if (bottom <= 0.001 && bottom > -0.5 && onPlate(gun.position)) {
+    gun.position.y -= bottom;
+    gunVelocity.y = gunVelocity.y < -1 ? -gunVelocity.y * 0.3 : 0;
+    const friction = Math.exp(-7 * dt);
+    gunVelocity.x *= friction;
+    gunVelocity.z *= friction;
+    gunSpin.multiplyScalar(Math.exp(-10 * dt));
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(gun.quaternion);
+    const flat = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(0, Math.atan2(-forward.x, -forward.z), Math.PI / 2, 'YXZ'));
+    gun.quaternion.slerp(flat, 1 - Math.exp(-10 * dt));
+  }
+  const bump = pushOut(gun.position, 0.05);
+  if (bump.lengthSq()) { gun.position.add(bump); gunVelocity.x *= -0.3; gunVelocity.z *= -0.3; }
+  if (gun.position.y < -10) resetGun();
+}
+
+// ---------- Movement ----------
+const velocity = new THREE.Vector3(), before = new THREE.Vector3();
+const headPos = new THREE.Vector3(), push = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+const toWorld = local => local.applyQuaternion(rig.quaternion).add(rig.position);
+const headWorld = () => toWorld(camera.position.clone());
+const headYaw = () => new THREE.Euler().setFromQuaternion(
+  rig.quaternion.clone().multiply(camera.quaternion), 'YXZ').y;
+function jointWorldPosition(hand, name, target = new THREE.Vector3()) {
+  const joint = hand.handSpace?.joints?.get(name);
+  if (!joint) return null;
+  return joint.getWorldPosition(target);
+}
+function pinchStrength(hand, fingerName) {
+  if (!hand.tracked) return 0;
+  const thumb = jointWorldPosition(hand, 'thumb-tip');
+  const fingerTip = jointWorldPosition(hand, fingerName);
+  if (!thumb || !fingerTip) return 0;
+  const distance = thumb.distanceTo(fingerTip);
+  return THREE.MathUtils.clamp((0.065 - distance) / 0.045, 0, 1);
+}
+function handPosition(hand) {
+  if (hand.tracked) {
+    const wrist = jointWorldPosition(hand, 'wrist');
+    if (wrist) return wrist;
+  }
+  return toWorld(hand.grip.position.clone().sub(camera.position).multiplyScalar(ARM_LENGTH).add(camera.position));
+}
+function handOrientation(hand) {
+  if (hand.tracked) {
+    const wrist = hand.handSpace?.joints?.get('wrist');
+    if (wrist) return wrist.getWorldQuaternion(new THREE.Quaternion());
+  }
+  return rig.quaternion.clone().multiply(hand.aim.quaternion);
+}
+
+// right joystick: spin around your own head so you stay in place
+function turn(dt) {
+  const right = hands.find(h => h.connected && h.side === 1);
+  const x = right?.pad?.axes[2] || 0;
+  if (Math.abs(x) < 0.2) return;
+  const angle = -x * TURN_SPEED * dt, head = headWorld();
+  rig.position.sub(head).applyAxisAngle(up, angle).add(head);
+  rig.rotateY(angle);
+  velocity.applyAxisAngle(up, angle);
+  hands.forEach(h => h.anchor = null);
+}
+let slapWait = 0;
+const swing = new THREE.Vector3();
+
+// how far to move a ball so it is outside every tree
+function pushOut(point, radius) {
+  const p = point.clone();
+  for (const s of map.userData.near?.(point) ?? map.userData.solid) {
+    if (p.x <= s.min.x - radius || p.x >= s.max.x + radius || p.z <= s.min.z - radius || p.z >= s.max.z + radius ||
+        p.y <= s.min.y - radius || p.y >= s.max.y + radius) continue;
+    const ways = [['x', s.min.x - radius], ['x', s.max.x + radius], ['z', s.min.z - radius], ['z', s.max.z + radius],
+      ['y', s.max.y + radius]];
+    if (s.min.y > 0) ways.push(['y', s.min.y - radius]);
+    const [axis, value] = ways.reduce((a, b) => Math.abs(p[b[0]] - b[1]) < Math.abs(p[a[0]] - a[1]) ? b : a);
+    p[axis] = value;
+  }
+  return p.sub(point);
+}
+// what a hand is touching: the floor or the side of a tree
+function contact(p) {
+  if (p.y < HAND_SIZE && p.y > -0.5 && onPlate(p))
+    return { point: new THREE.Vector3(p.x, HAND_SIZE, p.z), normal: new THREE.Vector3(0, 1, 0) };
+  const out = pushOut(p, HAND_SIZE);
+  if (out.lengthSq() < 1e-8) return null;
+  return { point: p.clone().add(out), normal: out.normalize() };
+}
+
+function move(dt) {
+  turn(dt);
+  slapWait -= dt;
+  const falling = velocity.y;
+  let anchored = false;
+  before.copy(rig.position);
+  velocity.y -= GRAVITY * dt;
+  rig.position.addScaledVector(velocity, dt);
+
+  push.set(0, 0, 0);
+  let touching = 0;
+  for (const hand of hands) {
+    if (!hand.connected) continue;
+    const p = handPosition(hand);
+    // let go as soon as the hand moves away from the surface
+    if (hand.anchor) {
+      const away = p.clone().sub(hand.anchor);
+      if (away.dot(hand.normal) > 0.005 || away.length() > 0.7) hand.anchor = null;
+    }
+    if (!hand.anchor) {
+      const touch = contact(p);
+      if (touch) {
+        hand.anchor = touch.point;
+        hand.normal = touch.normal;
+        if (slapWait <= 0 && hand.velocity.length() > 0.5) { sounds.slap(); slapWait = 0.15; }
+      }
+    }
+    anchored ||= !!hand.anchor;
+    if (hand.anchor) { push.add(hand.anchor).sub(p); touching++; }
+  }
+  if (touching) rig.position.addScaledVector(push, 1 / touching);
+
+  headPos.copy(headWorld());
+  const grounded = headPos.y < BODY_HEIGHT && headPos.y > -0.5 && onPlate(headPos);
+  if (grounded) rig.position.y += BODY_HEIGHT - headPos.y;
+  if (grounded && !anchored && falling < -2.5) sounds.land();
+
+  // trees are solid
+  const bump = pushOut(headPos, 0.22);
+  rig.position.add(bump);
+  headPos.add(bump);
+
+  if (touching) {
+    velocity.copy(rig.position).sub(before).divideScalar(dt).clampLength(0, MAX_SPEED);
+    if (!wasTouching) swing.copy(velocity);
+    swing.lerp(velocity, 0.3);
+  } else {
+    // launch with the speed of your whole swing, not just the last frame
+    if (wasTouching && swing.length() > 1) {
+      velocity.copy(swing).multiplyScalar(JUMP_BOOST).clampLength(0, MAX_SPEED);
+      if (velocity.length() > 3) sounds.jump();
+    }
+    if (bump.y > 0) velocity.y = Math.max(0, velocity.y);
+    if (grounded || bump.y > 0) {
+      velocity.y = Math.max(0, velocity.y);
+      velocity.x *= Math.exp(-2.5 * dt);
+      velocity.z *= Math.exp(-2.5 * dt);
+    }
+  }
+  wasTouching = touching > 0;
+
+  // left joystick walking
+  const left = hands.find(h => h.connected && h.side === -1);
+  const sx = left?.pad?.axes[2] || 0, sy = left?.pad?.axes[3] || 0;
+  if (Math.hypot(sx, sy) > 0.15)
+    rig.position.add(new THREE.Vector3(sx, 0, sy).applyAxisAngle(up, headYaw()).multiplyScalar(STICK_SPEED * dt));
+
+  // the town fence keeps you inside
+  if (mode === 'survival') {
+    const head = headWorld();
+    rig.position.x += THREE.MathUtils.clamp(head.x, -87, 87) - head.x;
+    rig.position.z += THREE.MathUtils.clamp(head.z, -87, 87) - head.z;
+  }
+
+  if (rig.position.y < -15) { rig.position.copy(town?.userData.spawn ?? new THREE.Vector3()); velocity.set(0, 0, 0); }
+}
+
+// ---------- Hands, items, UI ----------
+function updateHands(dt, me, yaw) {
+  for (const hand of hands) {
+    hand.mesh.visible = hand.arm.visible = hand.connected;
+    if (!hand.connected) continue;
+    hand.mesh.position.copy(hand.anchor || handPosition(hand));
+    hand.mesh.quaternion.copy(handOrientation(hand));
+    if (hand.last) hand.velocity.lerp(hand.mesh.position.clone().sub(hand.last).divideScalar(dt), 0.35);
+    hand.last = hand.mesh.position.clone();
+
+    const squeeze = hand.tracked ? pinchStrength(hand, 'index-finger-tip') : (hand.pad?.buttons[0]?.value || 0);
+    const gripping = hand.tracked ? pinchStrength(hand, 'middle-finger-tip') : (hand.pad?.buttons[1]?.value || 0);
+
+    if (gripping > 0.6 && !hand.gripped) {
+      hand.gripped = true;
+      scene.updateMatrixWorld(true);
+      const middle = gun.localToWorld(new THREE.Vector3(0, 0, -0.05));
+      if (!holder && gun.parent && middle.distanceTo(hand.mesh.position) < 0.25) {
+        pickUp(hand);
+        hand.triggerDown = squeeze > 0.3;
+      } else if (holder && holder !== hand &&
+          gun.localToWorld(new THREE.Vector3(0, 0.05, 0.01)).distanceTo(hand.mesh.position) < 0.13) {
+        hand.racking = { start: gun.worldToLocal(hand.mesh.position.clone()).z, pull: 0, full: false };
+        buzz(hand, 0.3, 30);
+      } else if (mode === 'zombies' && holder !== hand && pouch.position.distanceTo(hand.mesh.position) < 0.22) {
+        hand.mag = magazine();
+        hand.mesh.add(hand.mag);
+        sounds.grab();
+        buzz(hand, 0.3, 30);
+      }
+    } else if (gripping < 0.3) {
+      hand.gripped = false;
+      if (hand.racking?.full && holder) {
+        sounds.cock();
+        buzz(hand, 0.8, 70);
+        locked = false;
+        chambered = hasMag && ammo > 0;
+      }
+      hand.racking = null;
+      if (holder === hand) dropGun();
+      if (hand.mag) dropMag(hand.mesh, hand.velocity);
+      removeMag(hand);
+    }
+
+    // A or X drops the mag in that hand, or the mag in the pistol it holds
+    const button = (hand.pad?.buttons[4]?.value || 0) > 0.5;
+    if (button && !hand.button) {
+      if (hand.mag) { dropMag(hand.mesh, hand.velocity); removeMag(hand); sounds.eject(); }
+      else if (holder === hand && hasMag) ejectMag(hand);
+    }
+    hand.button = button;
+
+    if (hand.racking && holder) {
+      scene.updateMatrixWorld(true);
+      const z = gun.worldToLocal(hand.mesh.position.clone()).z;
+      hand.racking.pull = THREE.MathUtils.clamp(z - hand.racking.start, 0, 0.055);
+      if (hand.racking.pull > 0.035) hand.racking.full = true;
+    } else hand.racking = null;
+
+    // push a new mag into the bottom of the pistol
+    if (hand.mag && holder !== hand) {
+      scene.updateMatrixWorld(true);
+      const well = gun.localToWorld(new THREE.Vector3(0, -0.07, 0.018));
+      if (well.distanceTo(hand.mesh.position) < 0.15) {
+        if (hasMag) dropMag(gun, velocity);
+        ammo = MAG_SIZE;
+        hasMag = gunMag.visible = true;
+        chambered = false;
+        removeMag(hand);
+        sounds.reload();
+        buzz(hand, 0.7, 60);
+      }
+    }
+
+    if (holder === hand) {
+      hand.model?.fingers.forEach((f, i) => f.curl(i === 0 ? 0.5 + squeeze * 0.8 : 1.5));
+      trigger.position.z = -0.043 + squeeze * 0.01;
+      if (squeeze > 0.7 && !hand.triggerDown) { hand.triggerDown = true; shoot(hand); }
+      if (squeeze < 0.3) hand.triggerDown = false;
+      flash.visible = recoil > 0.6;
+      flashLight.intensity = flash.visible ? 6 : 0;
+      gun.rotation.x = recoil * 0.3;
+      recoil = Math.max(0, recoil - dt * 7);
+    } else {
+      hand.model?.fingers.forEach((f, i) => f.curl(hand.mag || hand.racking ? 1.2 : 0.2 + (i === 0 ? squeeze : gripping) * 1.3));
+    }
+
+    const shoulder = new THREE.Vector3(hand.side * 0.2, -0.28, 0.1).applyAxisAngle(up, yaw).add(me);
+    const wrist = new THREE.Vector3(hand.side * 0.035, 0, 0.065)
+      .applyQuaternion(hand.mesh.quaternion).add(hand.mesh.position);
+    const line = wrist.clone().sub(shoulder);
+    hand.arm.position.copy(shoulder).addScaledVector(line, 0.5);
+    hand.arm.scale.y = Math.max(0.01, line.length());
+    hand.arm.quaternion.setFromUnitVectors(up, line.normalize());
+  }
+}
+
+// ---------- Dropped mags ----------
+function dropMag(from, speed) {
+  const m = magazine();
+  scene.updateMatrixWorld(true);
+  from.localToWorld(m.position.set(0, from === gun ? -0.09 : 0, 0));
+  from.getWorldQuaternion(m.quaternion);
+  scene.add(m);
+  looseMags.push({ mesh: m, velocity: speed.clone().clampLength(0, 5), life: 8, landed: false });
+}
+function ejectMag(hand) {
+  dropMag(gun, hand.velocity);
+  hasMag = gunMag.visible = false;
+  chambered = false;
+  ammo = 0;
+  sounds.eject();
+  buzz(hand, 0.4, 40);
+}
+const lying = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 2));
+function updateMags(dt) {
+  for (let i = looseMags.length - 1; i >= 0; i--) {
+    const m = looseMags[i], p = m.mesh.position;
+    m.velocity.y -= GRAVITY * dt;
+    p.addScaledVector(m.velocity, dt);
+    const bump = pushOut(p, 0.04);
+    if (bump.lengthSq()) { p.add(bump); m.velocity.x = m.velocity.z = 0; }
+    if (p.y < 0.022 && p.y > -0.5 && onPlate(p)) {
+      p.y = 0.022;
+      m.velocity.set(0, 0, 0);
+      m.mesh.quaternion.slerp(lying, 1 - Math.exp(-15 * dt));
+      if (!m.landed) { m.landed = true; sounds.clatter(); }
+    }
+    m.life -= dt;
+    if (m.life <= 0 || p.y < -10) { scene.remove(m.mesh); looseMags.splice(i, 1); }
+  }
+}
+
+// ---------- Menu and laser pointers ----------
+function label(width, height, lines, color) {
+  const texture = canvasTexture(width * 800, height * 800, g => {
+    const w = width * 800, h = height * 800;
+    g.fillStyle = color; g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#fff'; g.lineWidth = 8; g.strokeRect(4, 4, w - 8, h - 8);
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    lines.forEach(([text, size], i) => {
+      g.font = 'bold ' + size + 'px sans-serif';
+      g.fillText(text, w / 2, h * (i + 1) / (lines.length + 1));
+    });
+  });
+  return new THREE.Mesh(new THREE.PlaneGeometry(width, height),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, toneMapped: false, fog: false }));
+}
+const menu = new THREE.Group();
+const titleSign = label(1.1, 0.22, [['GORILLA ZOMBIES', 80]], 'rgba(20,10,40,0.9)');
+titleSign.position.y = 0.3;
+const survivalButton = label(0.52, 0.3, [['SURVIVAL', 62], ['Neighborhood', 36]], '#1f6b4a');
+survivalButton.position.x = -0.29;
+survivalButton.userData.mode = 'survival';
+const zombieButton = label(0.52, 0.3, [['ZOMBIE KILLING', 44], ['Fight them off', 36]], '#8a2a2a');
+zombieButton.position.x = 0.29;
+zombieButton.userData.mode = 'zombies';
+menu.add(titleSign, survivalButton, zombieButton);
+menu.visible = false;
+scene.add(menu);
+
+const startSign = label(0.8, 0.16, [['PICK UP THE GUN TO BEGIN', 40]], 'rgba(20,10,40,0.85)');
+startSign.visible = false;
+scene.add(startSign);
+
+const pointers = [0, 1].map(() => {
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]),
+    new THREE.LineBasicMaterial({ color: 0x8fe8ff }));
+  const dot = new THREE.Mesh(ball(0.015), new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }));
+  line.visible = dot.visible = false;
+  scene.add(line, dot);
+  return { line, dot, over: null };
+});
+
+function updateMenu(dt, me) {
+  if (!menuPlaced) {
+    menuWait -= dt;
+    if (menuWait > 0) return;
+    const yaw = headYaw();
+    menu.position.set(0, 0, -1.4).applyAxisAngle(up, yaw).add(me);
+    menu.position.y = Math.max(0.6, me.y - 0.1);
+    menu.rotation.y = yaw;
+    menu.visible = menuPlaced = true;
+  }
+  scene.updateMatrixWorld(true);
+  let choice = null;
+  const over = new Set();
+  hands.forEach((hand, i) => {
+    const p = pointers[i];
+    p.line.visible = p.dot.visible = hand.connected;
+    if (!hand.connected) return;
+    const start = hand.mesh.position;
+    const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(hand.mesh.quaternion);
+    ray.set(start, direction);
+    const hit = ray.intersectObjects([survivalButton, zombieButton])[0];
+    const length = hit ? hit.distance : 3;
+    p.line.position.copy(start);
+    p.line.quaternion.copy(hand.mesh.quaternion);
+    p.line.scale.z = length;
+    p.dot.position.copy(start).addScaledVector(direction, length);
+    const target = hit ? hit.object : null;
+    if (target && target !== p.over) { sounds.hover(); buzz(hand, 0.2, 20); }
+    p.over = target;
+    if (target) over.add(target);
+    const squeeze = hand.pad?.buttons[0]?.value || 0;
+    if (squeeze > 0.7 && !hand.triggerDown) { hand.triggerDown = true; if (target) choice = target; }
+    if (squeeze < 0.3) hand.triggerDown = false;
+  });
+  for (const b of [survivalButton, zombieButton]) b.scale.setScalar(over.has(b) ? 1.1 : 1);
+  if (choice) startMode(choice.userData.mode);
+}
+
+
+// ---------- In-game pause menu (left controller menu / stick-click fallback) ----------
+const pauseMenu = new THREE.Group();
+const pausePanel = label(1.55, 0.92, [['GORILLA ZOMBIES', 54], ['PLAYERS     SETTINGS     QUIT', 30],
+  ['Press trigger to select', 24]], 'rgba(18,20,30,0.96)');
+pauseMenu.add(pausePanel);
+const pauseButtons = [];
+function pauseButton(text, x, y, color, action, width = 0.42) {
+  const mesh = label(width, 0.16, [[text, 34]], color);
+  mesh.position.set(x, y, 0.012);
+  mesh.userData.action = action;
+  pauseMenu.add(mesh);
+  pauseButtons.push(mesh);
+  return mesh;
+}
+pauseButton('PLAYERS', -0.43, 0.31, '#245bb5', 'players', 0.48);
+pauseButton('SETTINGS', 0.16, 0.31, '#454653', 'settings', 0.48);
+pauseButton('X', 0.66, 0.31, '#8b3030', 'close', 0.18);
+const pauseContent = label(1.28, 0.36, [['Players in session', 34], ['You', 28]], 'rgba(35,38,49,0.98)');
+pauseContent.position.set(0, -0.02, 0.014);
+pauseMenu.add(pauseContent);
+pauseButton('QUIT GAME', 0, -0.34, '#a52b2b', 'quit', 0.62);
+pauseMenu.visible = false;
+scene.add(pauseMenu);
+
+function refreshPausePage() {
+  const lines = pausePage === 'players'
+    ? [['PLAYERS', 38], ['Players in session', 29], ['You', 27], [netStatus === 'online' ? 'Online session' : 'Solo session', 24]]
+    : [['SETTINGS', 38], ['Master Volume     100%', 27], ['Music Volume       50%', 27], ['SFX Volume          100%', 27],
+       ['Graphics Quality     High', 25], ['Movement Mode     Smooth', 25], ['Menu Distance       3m', 25], ['Menu Size             100%', 25]];
+  const texture = canvasTexture(1024, 300, g => {
+    g.fillStyle = 'rgba(35,38,49,0.98)'; g.fillRect(0, 0, 1024, 300);
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    lines.forEach((line, i) => { g.font = 'bold ' + line[1] + 'px sans-serif'; g.fillText(line[0], 512, 34 + i * (lines.length > 5 ? 34 : 57)); });
+  });
+  pauseContent.material.map = texture;
+  pauseContent.material.needsUpdate = true;
+  pauseButtons.forEach(b => {
+    if (b.userData.action === 'players' || b.userData.action === 'settings') {
+      const active = b.userData.action === pausePage;
+      b.material.map = canvasTexture(400, 128, g => {
+        g.fillStyle = active ? '#245bb5' : '#454653'; g.fillRect(0,0,400,128);
+        g.strokeStyle = '#fff'; g.lineWidth = 5; g.strokeRect(3,3,394,122);
+        g.fillStyle = '#fff'; g.font = 'bold 36px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(b.userData.action.toUpperCase(),200,64);
+      });
+      b.material.needsUpdate = true;
+    }
+  });
+}
+function openPauseMenu() {
+  if (mode === 'menu') return;
+  paused = true;
+  pausePage = 'players';
+  pausePlaced = false;
+  pauseMenu.visible = true;
+  refreshPausePage();
+}
+function closePauseMenu() {
+  paused = false;
+  pausePlaced = false;
+  pauseMenu.visible = false;
+  pointers.forEach(p => { p.line.visible = p.dot.visible = false; p.over = null; });
+}
+function updatePauseMenu(dt, me) {
+  if (!pausePlaced) {
+    const yaw = headYaw();
+    pauseMenu.position.set(0, 0, -1.35).applyAxisAngle(up, yaw).add(me);
+    pauseMenu.position.y = Math.max(0.7, me.y - 0.05);
+    pauseMenu.rotation.y = yaw;
+    pausePlaced = true;
+  }
+  scene.updateMatrixWorld(true);
+  let choice = null;
+  hands.forEach((hand, i) => {
+    const p = pointers[i];
+    p.line.visible = p.dot.visible = hand.connected;
+    if (!hand.connected) return;
+    hand.mesh.position.copy(handPosition(hand));
+    hand.mesh.quaternion.copy(handOrientation(hand));
+    const direction = new THREE.Vector3(0, 0, -1).applyQuaternion(hand.mesh.quaternion);
+    ray.set(hand.mesh.position, direction);
+    const hit = ray.intersectObjects(pauseButtons)[0];
+    const length = hit ? hit.distance : 2.5;
+    p.line.position.copy(hand.mesh.position);
+    p.line.quaternion.copy(hand.mesh.quaternion);
+    p.line.scale.z = length;
+    p.dot.position.copy(hand.mesh.position).addScaledVector(direction, length);
+    const pressed = hand.tracked ? pinchStrength(hand, 'index-finger-tip') > 0.75 : (hand.pad?.buttons[0]?.value || 0) > 0.7;
+    if (pressed && !hand.triggerDown) { hand.triggerDown = true; if (hit) choice = hit.object; }
+    if (!pressed) hand.triggerDown = false;
+    pauseButtons.forEach(b => b.scale.setScalar(hit?.object === b ? 1.08 : 1));
+  });
+  if (!choice) return;
+  const action = choice.userData.action;
+  if (action === 'close') closePauseMenu();
+  else if (action === 'players' || action === 'settings') { pausePage = action; refreshPausePage(); }
+  else if (action === 'quit') { closePauseMenu(); openMenu(); }
+}
+function updatePauseToggle() {
+  const left = hands.find(h => h.connected && h.side === -1);
+  // Quest reserves the system/menu key in some browser versions. Use it when exposed,
+  // with left-thumbstick click as a reliable fallback.
+  const menuDown = !!(left && (left.tracked
+    ? pinchStrength(left, 'index-finger-tip') > 0.8
+    : ((left.pad?.buttons[6]?.pressed) || (left.pad?.buttons[6]?.value > 0.7) || (left.pad?.buttons[3]?.pressed))));
+  if (menuDown && !pauseToggleWasDown) {
+    if (paused) closePauseMenu(); else openPauseMenu();
+  }
+  pauseToggleWasDown = menuDown;
+}
+
+function clearGame() {
+  leaveMatch();
+  clearHorde();
+  [...zombies].forEach(removeZombie);
+  looseMags.splice(0).forEach(m => scene.remove(m.mesh));
+  hands.forEach(h => { removeMag(h); h.anchor = h.last = null; });
+  holder = null;
+  scene.remove(gun);
+  flash.visible = false;
+  flashLight.intensity = 0;
+  health = 100; hunger = 100; thirst = 100; needsTick = 0; ammo = MAG_SIZE; kills = 0; started = false; spawnTimer = 2;
+  clearWorldPickups();
+  hasMag = gunMag.visible = true;
+  chambered = true; locked = false; kick = bloodTime = 0; wasTouching = false;
+  splats.splice(0).forEach(o => scene.remove(o));
+  tracers.splice(0).forEach(t => scene.remove(t.bullet, t.trail));
+  effects.splice(0).forEach(e => scene.remove(e.object));
+  hands.forEach(h => h.racking = null);
+  velocity.set(0, 0, 0);
+  rig.position.set(0, 0, 0);
+  rig.rotation.set(0, 0, 0);
+}
+function startMode(next) {
+  closePauseMenu();
+  clearGame();
+  mode = next;
+  setMap(next);
+  if (next === 'survival') { standAtSpawn(); spawnWorldPickups(); }
+  menu.visible = false;
+  pointers.forEach(p => { p.line.visible = p.dot.visible = false; p.over = null; });
+  if (next === 'survival') { started = true; safeTime = 5; calmTime = 0; }
+  else resetGun();
+  sounds.select();
+  if (next === 'survival') joinMatch();
+}
+function openMenu() {
+  closePauseMenu();
+  mine.visible = false;
+  clearGame();
+  setMap('zombies');
+  mode = 'menu';
+  menuPlaced = false;
+  menuWait = 0.3;
+}
+
+function update(dt) {
+  updatePauseToggle();
+  const playing = mode !== 'menu';
+  if (paused) {
+    const me = headWorld();
+    body.position.copy(me);
+    body.rotation.y = headYaw();
+    updatePauseMenu(dt, me);
+    return;
+  }
+  if (deadTime > 0) {
+    deadTime -= dt;
+    if (deadTime <= 0) {
+      if (mode === 'survival') respawnSurvivor();
+      else openMenu();
+    }
+  } else if (playing) {
+    move(dt);
+  }
+  const me = headWorld();
+  const yaw = headYaw();
+  if (mode === 'survival' && deadTime <= 0) updateWorldPickups(dt, me);
+  body.position.copy(me);
+  body.rotation.y = yaw;
+  pouch.position.set(-0.27, -0.38, -0.05).applyAxisAngle(up, yaw).add(me);
+  pouch.position.y = Math.max(0.09, pouch.position.y);
+  pouch.rotation.y = yaw;
+  updateHands(dt, me, yaw);
+  town?.userData.update(me);
+  dressPlayer(me, yaw);
+  netUpdate(dt, me);
+  updateHorde(dt, me);
+  if (mode === 'menu') updateMenu(dt, me);
+  else {
+    if (mode === 'zombies') gunPhysics(dt);
+    updateMags(dt);
+    if (health <= 0 && deadTime <= 0) deadTime = 4;
+    if (deadTime <= 0) {
+      updateZombies(dt, me);
+      
+    }
+  }
+  startSign.visible = mode === 'zombies' && !started;
+  if (startSign.visible) {
+    startSign.position.set(gun.position.x, gun.position.y + 0.55 + Math.sin(performance.now() / 400) * 0.03, gun.position.z);
+    startSign.rotation.y = yaw;
+  }
+  fireflies.position.set(
+    me.x + Math.sin(performance.now() / 4000), Math.sin(performance.now() / 900) * 0.1, me.z);
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const e = effects[i];
+    e.life -= dt;
+    if (e.speed) { e.speed.y -= GRAVITY * dt; e.object.position.addScaledVector(e.speed, dt); }
+    if (e.stains && e.object.position.y < 0.02) { stain(e.object.position); e.life = 0; }
+    if (e.life <= 0) {
+      scene.remove(e.object);
+      if (e.object.isLine) { e.object.geometry.dispose(); e.object.material.dispose(); }
+      effects.splice(i, 1);
+    }
+  }
+  hurtTime = Math.max(0, hurtTime - dt);
+  bloodTime = Math.max(0, bloodTime - dt);
+  screenBlood.material.opacity = Math.min(1, bloodTime);
+  updateTracers(dt);
+  // slide moves when you shoot, lock back, or pull it
+  kick = Math.max(0, kick - dt * 12);
+  const pulled = hands.find(h => h.racking)?.racking.pull;
+  slide.position.z = pulled ?? Math.max(locked ? 0.04 : 0, kick * 0.04);
+  hurtScreen.material.opacity = deadTime > 0 ? 0.55 : hurtTime * 1.3;
+  sun.position.set(me.x + 8, 14, me.z + 6);
+  sun.target.position.set(me.x, 0, me.z);
+  sky.position.set(me.x, 0, me.z);
+  drawHud();
+}
+
+// ---------- Gorilla characters (Survival) ----------
+const camo = canvasTexture(64, 64, g => {
+  g.fillStyle = '#4d5a2c'; g.fillRect(0, 0, 64, 64);
+  let n = 7;
+  const r = () => (n = (n * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 70; i++) {
+    g.fillStyle = ['#2c3418', '#6e6a3c', '#4a3a22'][i % 3];
+    g.beginPath(); g.ellipse(r() * 64, r() * 64, 3 + r() * 7, 2 + r() * 4, r() * 3, 0, 7); g.fill();
+  }
+});
+camo.wrapS = camo.wrapT = THREE.RepeatWrapping;
+camo.repeat.set(2, 2);
+// black, dark grey, grey, white, brown, red, blue, green, purple, yellow, cyan, pink, orange, navy, camo
+const COLORS = [0x232125, 0x48484e, 0x7d7d86, 0xdcdce2, 0x66351f, 0xb51f26, 0x173c9e, 0x35801d,
+  0x5a22a3, 0xdca80f, 0x14a5cc, 0xcc4791, 0xdd650f, 0x172855, 'camo'];
+const furs = COLORS.map(c => mat(c === 'camo' ? 0xffffff : c, { map: c === 'camo' ? camo : null, flatShading: true }));
+const chestGrey = mat(0x9b9ba3, { flatShading: true });
+const faceMaterial = new THREE.MeshStandardMaterial({ transparent: true, alphaTest: 0.5, roughness: 0.9,
+  map: canvasTexture(128, 160, g => {
+    const shape = (color, points) => {
+      g.fillStyle = color; g.beginPath(); points.forEach(([x, y]) => g.lineTo(x, y)); g.closePath(); g.fill();
+    };
+    const oval = (color, x, y, rx, ry) => { g.fillStyle = color; g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 7); g.fill(); };
+    shape('#151518', [[20, 8], [52, 4], [64, 18], [76, 4], [108, 8], [124, 40], [114, 76], [98, 90], [98, 150], [86, 158], [42, 158], [30, 150], [30, 90], [14, 76], [4, 40]]);
+    shape('#c6c5cc', [[24, 14], [50, 11], [64, 27], [78, 11], [104, 14], [116, 42], [107, 72], [91, 84], [91, 145], [83, 151], [45, 151], [37, 145], [37, 84], [21, 72], [12, 42]]);
+    [40, 88].forEach(x => { oval('#151518', x, 48, 21, 23); oval('#f2f2f4', x, 50, 13, 14); oval('#151518', x, 51, 7, 8); });
+    oval('#3a3a40', 54, 100, 4, 6); oval('#3a3a40', 74, 100, 4, 6);
+    g.fillStyle = '#2a2a30'; g.fillRect(42, 126, 44, 5);
+  })
+});
+const headRound = new THREE.IcosahedronGeometry(0.15, 1), faceShape = new THREE.PlaneGeometry(0.19, 0.237);
+const torsoRound = new THREE.LatheGeometry([[0, -0.27], [0.12, -0.25], [0.16, -0.12], [0.24, 0.05], [0.23, 0.15], [0.12, 0.23], [0, 0.24]]
+  .map(([x, y]) => new THREE.Vector2(x, y)), 8);
+const upperArm = new THREE.CylinderGeometry(0.068, 0.095, 1, 6), foreArm = new THREE.CylinderGeometry(0.09, 0.062, 1, 6);
+const elbowShape = new THREE.IcosahedronGeometry(0.072, 0);
+
+function gorillaTorso(fur) {
+  const group = new THREE.Group();
+  part(group, torsoRound, fur, 0, 0, 0).scale.z = 0.7;
+  part(group, box(0.21, 0.25, 0.05), chestGrey, 0, -0.04, -0.14).rotation.x = -0.12;
+  return group;
+}
+function gorillaArm(fur) {
+  const group = new THREE.Group();
+  const upper = part(group, upperArm, fur, 0, 0, 0), elbow = part(group, elbowShape, fur, 0, 0, 0);
+  const fore = part(group, foreArm, fur, 0, 0, 0);
+  function stretch(mesh, a, b) {
+    const line = b.clone().sub(a);
+    mesh.position.copy(a).addScaledVector(line, 0.5);
+    mesh.scale.y = Math.max(0.01, line.length());
+    mesh.quaternion.setFromUnitVectors(up, line.normalize());
+  }
+  return {
+    group,
+    reach(shoulder, wrist, side, yaw) {
+      const bend = shoulder.clone().add(wrist).multiplyScalar(0.5)
+        .add(new THREE.Vector3(side * 0.09, -0.04, 0.05).applyAxisAngle(up, yaw));
+      elbow.position.copy(bend);
+      stretch(upper, shoulder, bend);
+      stretch(fore, bend, wrist);
+    }
+  };
+}
+// another player's whole gorilla: head, face, chest, long arms and hands, no legs
+function gorillaAvatar(color) {
+  const fur = furs[color], root = new THREE.Group();
+  const head = new THREE.Group();
+  part(head, headRound, fur, 0, 0.01, 0.02).scale.set(1, 1.18, 1);
+  part(head, faceShape, faceMaterial, 0, -0.01, -0.158).rotation.y = Math.PI;
+  const torso = gorillaTorso(fur);
+  const arms = [-1, 1].map(() => gorillaArm(fur));
+  const palms = [-1, 1].map(side => {
+    const palm = new THREE.Group();
+    part(palm, box(0.06, 0.12, 0.11), fur, side * 0.02, 0, 0.02);
+    [-0.04, 0, 0.04].forEach(y => part(palm, box(0.035, 0.03, 0.1), fur, side * 0.015, y, -0.075).rotation.y = side * 0.3);
+    part(palm, box(0.035, 0.035, 0.09), fur, -side * 0.02, 0.065, -0.01).rotation.x = 0.7;
+    return palm;
+  });
+  root.add(head, torso, ...arms.map(a => a.group), ...palms);
+  return { root, head, torso, arms, palms, gun: null };
+}
+function shoulderOf(head, side, yaw) {
+  return new THREE.Vector3(side * 0.21, -0.22, 0.09).applyAxisAngle(up, yaw).add(head);
+}
+
+// your own body in Survival
+let myColor = Math.floor(Math.random() * COLORS.length);
+const myTorso = gorillaTorso(furs[myColor]), myArms = [gorillaArm(furs[myColor]), gorillaArm(furs[myColor])];
+const mine = new THREE.Group();
+mine.add(myTorso, myArms[0].group, myArms[1].group);
+mine.visible = false;
+scene.add(mine);
+function setMyColor(color) {
+  myColor = color;
+  for (const group of [myTorso, ...myArms.map(a => a.group)])
+    group.traverse(o => { if (o.isMesh && o.material !== chestGrey) o.material = furs[color]; });
+}
+function dressPlayer(me, yaw) {
+  const survival = mode === 'survival';
+  mine.visible = survival;
+  if (survival) body.visible = false;
+  myTorso.position.set(0, -0.42, 0.14).applyAxisAngle(up, yaw).add(me);
+  myTorso.rotation.y = yaw;
+  hands.forEach((hand, i) => {
+    hand.model?.group.traverse(o => {
+      if (!o.isMesh) return;
+      o.userData.normal ||= o.material;
+      o.material = survival ? furs[myColor] : o.userData.normal;
+    });
+    myArms[i].group.visible = survival && hand.connected;
+    if (!survival || !hand.connected) return;
+    hand.arm.visible = false;
+    const wrist = new THREE.Vector3(hand.side * 0.035, 0, 0.065).applyQuaternion(hand.mesh.quaternion).add(hand.mesh.position);
+    myArms[i].reach(shoulderOf(me, hand.side, yaw).setY(me.y - 0.34), wrist, hand.side, yaw);
+  });
+}
+
+// ---------- Multiplayer (Survival only) ----------
+// The first player in a room hosts it and passes messages between everyone else.
+const ROOM_SIZE = 8;
+const roomName = n => 'gz-survival-' + ((globalThis.location?.host || '') + (globalThis.location?.pathname || ''))
+  .toLowerCase().replace(/[^a-z0-9]/g, '') + '-' + n;
+const others = new Map();   // id -> { color, state, avatar, seen }
+let peer = null, hostLink = null, guests = new Map(), session = 0, netStatus = 'off', myId = 'host', sendWait = 0;
+
+const numbers = (a, n) => Array.isArray(a) && a.length === n && a.every(v => Number.isFinite(v) && Math.abs(v) < 1000);
+const validColor = c => Number.isInteger(c) && c >= 0 && c < COLORS.length;
+const pack = (p, q) => [p.x, p.y, p.z, q.x, q.y, q.z, q.w];
+
+function addPlayer(id, color) {
+  if (others.has(id) || !validColor(color)) return;
+  others.set(id, { color, state: null, avatar: null, seen: 0 });
+}
+function removePlayer(id) {
+  const player = others.get(id);
+  if (player?.avatar) scene.remove(player.avatar.root);
+  others.delete(id);
+}
+function receiveState(id, m) {
+  const player = others.get(id);
+  if (!player || !numbers(m.h, 7) || (m.l && !numbers(m.l, 7)) || (m.r && !numbers(m.r, 7))) return;
+  player.state = { h: m.h, l: m.l, r: m.r, safe: !!m.safe, gun: m.gun === 1 || m.gun === -1 ? m.gun : 0 };
+  player.seen = performance.now();
+}
+function receiveShot(m) {
+  if (!numbers(m.from, 3) || !numbers(m.to, 3)) return;
+  const from = new THREE.Vector3(...m.from);
+  fireBullet(from, new THREE.Vector3(...m.to));
+  if (from.distanceTo(headWorld()) < 40) sounds.shot();
+}
+const toGuests = (message, except) => guests.forEach((g, id) => { if (id !== except && g.link.open) g.link.send(message); });
+
+function leaveMatch() {
+  session++;
+  peer?.destroy();
+  peer = hostLink = null;
+  guests = new Map();
+  [...others.keys()].forEach(removePlayer);
+  netStatus = 'off';
+}
+function joinMatch() {
+  leaveMatch();
+  if (!globalThis.Peer) { netStatus = 'offline'; return; }
+  hostRoom(1, session);
+}
+// lost the connection: look for a match again after a short random wait
+function retry(ticket, room, wait = 800 + Math.random() * 2000) {
+  if (ticket !== session) return;
+  session++;
+  const next = session;
+  peer?.destroy();
+  peer = hostLink = null;
+  guests = new Map();
+  [...others.keys()].forEach(removePlayer);
+  netStatus = 'connecting';
+  setTimeout(() => { if (next === session) hostRoom(room, next); }, wait);
+}
+
+function hostRoom(room, ticket) {
+  netStatus = 'connecting';
+  const me = peer = new Peer(roomName(room));
+  me.on('open', () => { if (ticket === session) { netStatus = 'online'; myId = 'host'; } });
+  me.on('error', error => {
+    if (ticket !== session) return;
+    if (error.type === 'unavailable-id') { me.destroy(); guestRoom(room, ticket); }
+    else if (netStatus !== 'online') retry(ticket, 1, 5000);
+  });
+  me.on('disconnected', () => { if (ticket === session && !me.destroyed) me.reconnect(); });
+  me.on('connection', link => {
+    if (ticket !== session) return;
+    const id = String(link.peer);
+    const drop = () => {
+      if (ticket !== session || guests.get(id)?.link !== link) return;
+      guests.delete(id);
+      removePlayer(id);
+      toGuests({ t: 'leave', id });
+    };
+    link.on('close', drop);
+    link.on('error', drop);
+    link.on('data', m => {
+      if (ticket !== session || !m) return;
+      const guest = guests.get(id);
+      if (m.t === 'hello' && !guest) {
+        if (guests.size >= ROOM_SIZE - 1) { link.send({ t: 'full' }); return; }
+        const taken = new Set([myColor, ...[...guests.values()].map(g => g.color)]);
+        const free = COLORS.map((_, i) => i).filter(i => !taken.has(i));
+        const color = validColor(m.color) && !taken.has(m.color) ? m.color : free[Math.floor(Math.random() * free.length)];
+        const players = [{ id: 'host', color: myColor }, ...[...guests].map(([gid, g]) => ({ id: gid, color: g.color }))];
+        guests.set(id, { link, color });
+        addPlayer(id, color);
+        link.send({ t: 'welcome', id, color, seed: town.userData.seed, players });
+        toGuests({ t: 'join', id, color }, id);
+      } else if (guest?.link === link && m.t === 's') {
+        receiveState(id, m);
+        toGuests({ t: 's', id, h: m.h, l: m.l, r: m.r, gun: m.gun, safe: m.safe }, id);
+      } else if (guest?.link === link && m.t === 'shot') {
+        receiveShot(m);
+        toGuests({ t: 'shot', from: m.from, to: m.to }, id);
+      }
+    });
+  });
+}
+
+function guestRoom(room, ticket) {
+  const me = peer = new Peer();
+  me.on('error', () => retry(ticket, 1));
+  me.on('open', () => {
+    if (ticket !== session) return;
+    const link = hostLink = me.connect(roomName(room), { serialization: 'json' });
+    let welcomed = false;
+    setTimeout(() => { if (!welcomed) retry(ticket, 1); }, 8000);
+    link.on('open', () => link.send({ t: 'hello', color: myColor }));
+    link.on('close', () => retry(ticket, room));
+    link.on('error', () => retry(ticket, room));
+    link.on('data', m => {
+      if (ticket !== session || !m) return;
+      if (m.t === 'full') { welcomed = true; retry(ticket, room + 1, 200); }
+      else if (m.t === 'welcome' && validColor(m.color) && Number.isInteger(m.seed)) {
+        welcomed = true;
+        myId = m.id;
+        netStatus = 'online';
+        setMyColor(m.color);
+        m.players.forEach(p => addPlayer(p.id, p.color));
+        if (m.seed !== town.userData.seed) visitTown(m.seed);
+      } else if (m.t === 'join') addPlayer(m.id, m.color);
+      else if (m.t === 'leave') removePlayer(m.id);
+      else if (m.t === 's') receiveState(m.id, m);
+      else if (m.t === 'shot') receiveShot(m);
+      else if (m.t === 'z') readHorde(m.list);
+      else if (m.t === 'hit' && m.damage > 0 && m.damage <= 35) getHurt(m.damage);
+    });
+  });
+}
+// switch to the same neighborhood as the host
+function visitTown(seed) {
+  clearHorde();
+  setMap('survival', seed);
+  standAtSpawn();
+}
+function standAtSpawn() {
+  const spawn = town.userData.spawn;
+  rig.position.set(spawn.x - camera.position.x + Math.random() * 3 - 1.5, 0, spawn.z - camera.position.z + Math.random() * 3 - 1.5);
+  velocity.set(0, 0, 0);
+  hands.forEach(h => h.anchor = h.last = null);
+}
+function sendShot(from, to) {
+  const message = { t: 'shot', from: from.toArray(), to: to.toArray() };
+  if (hostLink?.open) hostLink.send(message);
+  else toGuests(message);
+}
+
+function netUpdate(dt, me) {
+  if (mode !== 'survival') return;
+  sendWait -= dt;
+  if (sendWait <= 0 && netStatus === 'online') {
+    sendWait = 0.05;
+    const message = { t: 's', h: pack(me, rig.quaternion.clone().multiply(camera.quaternion)), l: null, r: null, gun: holder?.side || 0,
+      safe: deadTime > 0 || safeTime > 0 };
+    for (const hand of hands)
+      if (hand.connected) message[hand.side < 0 ? 'l' : 'r'] = pack(hand.mesh.position, hand.mesh.quaternion);
+    if (hostLink?.open) hostLink.send(message);
+    else toGuests({ ...message, id: 'host' });
+  }
+
+  const ease = 1 - Math.exp(-15 * dt);
+  const position = new THREE.Vector3(), turnTo = new THREE.Quaternion();
+  for (const player of others.values()) {
+    const s = player.state;
+    const fresh = s && performance.now() - player.seen < 5000;
+    if (player.avatar) player.avatar.root.visible = fresh;
+    if (!fresh) continue;
+    const first = !player.avatar;
+    if (first) {
+      player.avatar = gorillaAvatar(player.color);
+      scene.add(player.avatar.root);
+    }
+    const a = player.avatar, k = first ? 1 : ease;
+    const follow = (object, data) => {
+      object.position.lerp(position.set(data[0], data[1], data[2]), k);
+      object.quaternion.slerp(turnTo.set(data[3], data[4], data[5], data[6]).normalize(), k);
+    };
+    follow(a.head, s.h);
+    const yaw = new THREE.Euler().setFromQuaternion(a.head.quaternion, 'YXZ').y;
+    a.torso.position.set(0, -0.34, 0.09).applyAxisAngle(up, yaw).add(a.head.position);
+    a.torso.rotation.y = yaw;
+    [s.l, s.r].forEach((data, i) => {
+      const side = i ? 1 : -1;
+      a.palms[i].visible = a.arms[i].group.visible = !!data;
+      if (!data) return;
+      follow(a.palms[i], data);
+      const wrist = new THREE.Vector3(side * 0.02, 0, 0.07).applyQuaternion(a.palms[i].quaternion).add(a.palms[i].position);
+      a.arms[i].reach(shoulderOf(a.head.position, side, yaw), wrist, side, yaw);
+    });
+    // show their pistol in the hand that holds it
+    if (s.gun && !a.gun) {
+      a.gun = gun.clone();
+      a.gun.children.filter(c => c.isLight).forEach(c => a.gun.remove(c));
+      a.gun.position.set(0, 0, 0);
+      a.gun.rotation.set(0, 0, 0);
+      a.gun.children.forEach(c => { if (c.type === 'Group' && c.position.z < -0.2) c.visible = false; });
+      a.root.add(a.gun);
+    }
+    if (a.gun) {
+      const palm = a.palms[s.gun < 0 ? 0 : 1];
+      a.gun.visible = !!s.gun;
+      a.gun.position.copy(palm.position);
+      a.gun.quaternion.copy(palm.quaternion);
+    }
+  }
+}
+addEventListener('pagehide', leaveMatch);
+
+// ---------- Survival zombies: gorilla horde ----------
+// speed is meters per second, weight is how often that class spawns
+const KINDS = [
+  { name: 'weak', hp: 50, speed: 1.0, damage: 6, weight: 50, size: 0.85, looks: [0, 1, 2, 5, 6, 11, 13] },
+  { name: 'normal', hp: 100, speed: 1.7, damage: 12, weight: 30, size: 1.0, looks: [3, 4, 7, 8, 10, 11, 14] },
+  { name: 'strong', hp: 220, speed: 2.5, damage: 20, weight: 15, size: 1.18, looks: [3, 4, 9, 10, 14] },
+  { name: 'elite', hp: 450, speed: 3.2, damage: 35, weight: 5, size: 1.35, looks: [12, 9] }
+];
+// skin, shirt, extra clothing
+const LOOKS = [
+  [0x56624a, 0x2b272d], [0xaaa1a6, 0xaaa1a6], [0x585d5e, 0x2d2b2d], [0x3a4f7c, 0x273e74, 'police'],
+  [0x717a5c, 0x585f4b, 'worker'], [0x5e3624, 0x5e3624], [0xb9b0b3, 0xb9b0b3], [0x50663e, 0x2f4529],
+  [0x656d85, 0x565e78], [0x7e2a2d, 0x7e2a2d], [0x555c4e, 0x2a2730, 'hoodie'], [0x8a8890, 0x77757d, 'stripes'],
+  [0x2b2026, 0x241b21], [0x9a7e68, 0x9a7e68], [0x4d3049, 0x42283f]
+];
+const hordeSkin = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+const whiteEyes = new THREE.MeshBasicMaterial({ color: 0xf4f4ff, toneMapped: false });
+const redEyes = new THREE.MeshBasicMaterial({ color: 0xff2a1a, toneMapped: false });
+const hordeShapes = new Map();
+
+// each look is built once, as one body and two arms, so big hordes stay cheap to draw
+function zombieShape(look, variant) {
+  const key = look + ',' + variant;
+  if (hordeShapes.has(key)) return hordeShapes.get(key);
+  let seed = look * 31 + variant * 977 + 5;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const [skin, shirt, wear] = LOOKS[look];
+  const face = new THREE.Color(skin).lerp(new THREE.Color(0x8d9286), 0.55).getHex();
+  const ball3 = (color, r, x, y, z, sx = 1, sy = 1, sz = 1, detail = 1) =>
+    tint(new THREE.IcosahedronGeometry(r, detail).scale(sx, sy, sz), color, x, y, z);
+  const block3 = (color, w, h, d, x, y, z, rx, ry, rz) => tint(box(w, h, d), color, x, y, z, rx, ry, rz);
+  // the zombie faces +z
+  const body = [
+    tint(torsoRound.clone().scale(1.05, 1, 0.75), shirt, 0, 0.7, 0),
+    ball3(skin, 0.155, 0, 1.09, 0.1, 1, 1.12, 1),
+    ball3(face, 0.1, 0, 1.075, 0.205, 1.1, 1.15, 0.55),
+    ball3(face, 0.072, 0, 1.015, 0.245, 1.15, 0.85, 0.75),
+    block3(0x1a0c0c, 0.085, 0.028, 0.02, 0, 0.99, 0.3),
+    block3(0xd9d4c4, 0.012, 0.022, 0.012, -0.025, 0.995, 0.312), block3(0xd9d4c4, 0.012, 0.022, 0.012, 0.025, 0.995, 0.312),
+    block3(0x1f1d20, 0.016, 0.02, 0.014, -0.02, 1.045, 0.3), block3(0x1f1d20, 0.016, 0.02, 0.014, 0.02, 1.045, 0.3),
+    ...[-0.158, 0.158].map(x => ball3(face, 0.045, x, 1.11, 0.08, 0.5, 1, 1, 0)),
+    ...[-0.052, 0.052].map(x => tint(new THREE.CylinderGeometry(0.044, 0.044, 0.03, 10), 0x0e0c0e, x, 1.11, 0.258, Math.PI / 2))
+  ];
+  if (wear === 'stripes') [0.6, 0.72, 0.84].forEach(y =>
+    body.push(tint(new THREE.CylinderGeometry(0.245, 0.235, 0.05, 8, 1, true).scale(1, 1, 0.78), 0x3b3940, 0, y, 0)));
+  if (wear === 'police') body.push(
+    tint(new THREE.CylinderGeometry(0.155, 0.135, 0.09, 8), 0x1d2a55, 0, 1.27, 0.09),
+    block3(0x14161c, 0.22, 0.02, 0.1, 0, 1.225, 0.235, 0.15),
+    block3(0xd2a52c, 0.05, 0.055, 0.02, 0, 1.275, 0.245), block3(0xd2a52c, 0.06, 0.07, 0.02, 0.09, 0.79, 0.19, -0.2),
+    block3(0x10141f, 0.025, 0.35, 0.02, 0, 0.68, 0.185, -0.05));
+  if (wear === 'worker') body.push(
+    tint(new THREE.SphereGeometry(0.17, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), 0xd8a814, 0, 1.19, 0.09),
+    block3(0xd8a814, 0.33, 0.025, 0.36, 0, 1.19, 0.11),
+    ...[-0.11, 0.11].flatMap(x => [block3(0xc75a17, 0.13, 0.38, 0.05, x, 0.72, 0.17, -0.06, x * 1.5),
+      block3(0xb9bcb6, 0.02, 0.38, 0.056, x, 0.72, 0.172, -0.06, x * 1.5)]),
+    block3(0xc75a17, 0.36, 0.38, 0.05, 0, 0.72, -0.17));
+  if (wear === 'hoodie') body.push(
+    tint(new THREE.SphereGeometry(0.205, 8, 6, Math.PI * 0.8, Math.PI * 1.4, 0, Math.PI * 0.75), shirt, 0, 1.11, 0.09),
+    tint(new THREE.ConeGeometry(0.1, 0.16, 6), shirt, 0, 1.29, 0.01, -0.5),
+    block3(0x8d8a92, 0.012, 0.16, 0.012, -0.045, 0.8, 0.2), block3(0x8d8a92, 0.012, 0.16, 0.012, 0.045, 0.8, 0.2));
+  // torn hem and blood
+  for (let i = 0; i < 7; i++) {
+    const a = i / 7 * Math.PI * 2;
+    body.push(tint(new THREE.ConeGeometry(0.05, 0.09, 3), shirt,
+      Math.cos(a) * 0.12, 0.43, Math.sin(a) * 0.09, Math.PI, a));
+  }
+  for (let i = 0; i < 2 + variant; i++)
+    body.push(ball3(0x5c0c0c, 0.03 + random() * 0.035, (random() - 0.5) * 0.24, 0.6 + random() * 0.24,
+      0.16 + random() * 0.012, 1, 1.4, 0.25, 0));
+
+  const arms = [-1, 1].map(side => {
+    const list = [];
+    const v = (x, y, z) => new THREE.Vector3(side * x, y, z);
+    // a tapered tube from a to b (positions are measured from the shoulder)
+    const tube = (color, a, b, top, bottom) => {
+      const line = b.clone().sub(a), g = new THREE.CylinderGeometry(top, bottom, line.length(), 6);
+      g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), line.normalize()));
+      const middle = a.clone().add(b).multiplyScalar(0.5);
+      list.push(tint(g, color, middle.x, middle.y, middle.z));
+    };
+    list.push(ball3(shirt, 0.105, 0, 0, 0, 1, 1, 1, 0));
+    tube(shirt, v(0, 0, 0), v(0.2, -0.33, 0.06), 0.068, 0.095);
+    list.push(ball3(skin, 0.074, side * 0.2, -0.33, 0.06, 1, 1, 1, 0));
+    tube(wear === 'police' || wear === 'hoodie' ? shirt : skin, v(0.2, -0.33, 0.06), v(0.24, -0.72, 0.3), 0.062, 0.095);
+    list.push(block3(skin, 0.15, 0.085, 0.14, side * 0.25, -0.77, 0.34));
+    [-0.052, 0, 0.052].forEach(f => tube(skin, v(0.25 + f, -0.775, 0.39), v(0.25 + f * 1.4, -0.845, 0.5), 0.017, 0.026));
+    tube(skin, v(0.18, -0.77, 0.32), v(0.11, -0.84, 0.4), 0.018, 0.028);
+    if (random() < 0.7) list.push(ball3(0x5c0c0c, 0.05, side * 0.23, -0.5 - random() * 0.15, 0.23, 0.8, 1.6, 0.6, 0));
+    return prop(list);
+  });
+  const eyes = prop([-0.052, 0.052].map(x =>
+    tint(new THREE.CylinderGeometry(0.024, 0.024, 0.02, 10), 0xffffff, x, 1.11, 0.275, Math.PI / 2)));
+  const shape = { body: prop(body), arms, eyes };
+  hordeShapes.set(key, shape);
+  return shape;
+}
+
+const horde = new Map();   // id -> zombie
+let nextZombie = 1, spawnWait = 0, hordeSend = 0, alone = 0, safeTime = 0, calmTime = 0, lastGrowl = 0;
+const HORDE_SIZE = 36;
+
+function addZombie(id, kind, look, variant, x, z) {
+  const info = KINDS[kind], shape = zombieShape(look, variant);
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(shape.body, hordeSkin);
+  const eyes = new THREE.Mesh(shape.eyes, info.name === 'elite' ? redEyes : whiteEyes);
+  const arms = shape.arms.map((geometry, i) => {
+    const arm = new THREE.Mesh(geometry, hordeSkin);
+    arm.position.set(i ? 0.25 : -0.25, 0.83, 0);
+    return arm;
+  });
+  group.add(body, eyes, ...arms);
+  if (info.name === 'elite') glow(group, 0xff2010, 0.5, 0, 1.11, 0.33);
+  group.scale.setScalar(info.size);
+  group.position.set(x, 0, z);
+  scene.add(group);
+  const zombie = { id, kind, look, variant, group, arms, body, eyes, hp: info.hp, state: 'wander', yaw: Math.random() * 7,
+    target: null, goal: null, timer: 0, look_: Math.random() * 0.3, seen: 0, cooldown: 1, attacks: 0, lunge: 0,
+    stuck: 0, detour: 0, walk: Math.random() * 6, net: null };
+  horde.set(id, zombie);
+  return zombie;
+}
+function removeHordeZombie(zombie) {
+  scene.remove(zombie.group);
+  zombie.group.children.forEach(c => c.isSprite && c.material.dispose());
+  horde.delete(zombie.id);
+}
+function clearHorde() {
+  [...horde.values()].forEach(removeHordeZombie);
+  alone = spawnWait = 0;
+}
+// ready for when survival weapons are added
+function damageHordeZombie(zombie, amount) {
+  zombie.hp -= amount;
+  if (zombie.hp <= 0) removeHordeZombie(zombie);
+}
+
+// everyone the zombies can hunt: you and the other players
+function hunted(me) {
+  const list = [];
+  if (deadTime <= 0 && safeTime <= 0) list.push({ id: myId, position: me });
+  for (const [id, player] of others) {
+    const s = player.state;
+    if (s && !s.safe && performance.now() - player.seen < 5000)
+      list.push({ id, position: new THREE.Vector3(s.h[0], s.h[1], s.h[2]) });
+  }
+  return list;
+}
+const inside = point => town.userData.near(point).some(b => b.containsPoint(point));
+function canSee(zombie, target) {
+  const from = zombie.group.position.clone().setY(1.1), line = target.clone().sub(from);
+  const steps = Math.ceil(line.length() / 0.7), point = new THREE.Vector3();
+  for (let i = 1; i < steps; i++) if (inside(point.copy(from).addScaledVector(line, i / steps))) return false;
+  return true;
+}
+function openSpot(x, z, spread) {
+  for (let tries = 0; tries < 12; tries++) {
+    const p = new THREE.Vector3(THREE.MathUtils.clamp(x + (Math.random() - 0.5) * spread, -84, 84), 0.6,
+      THREE.MathUtils.clamp(z + (Math.random() - 0.5) * spread, -84, 84));
+    if (pushOut(p, 0.5).lengthSq() === 0) return p;
+  }
+  return null;
+}
+// pick a class by rarity, and never spawn close to a player
+function spawnHorde(players, me, minimum) {
+  const indoor = town.userData.indoorSpawns;   // building interiors can fill this later
+  const around = indoor?.length && Math.random() < 0.3 ? indoor[Math.floor(Math.random() * indoor.length)] : null;
+  const center = around ? around.clone() : openSpot(0, 0, 165);
+  if (!center) return;
+  const everyone = [me, ...players.map(p => p.position)];
+  const far = p => everyone.every(e => Math.hypot(e.x - p.x, e.z - p.z) >= minimum);
+  if (!far(center)) return;
+  let roll = Math.random() * KINDS.reduce((sum, k) => sum + k.weight, 0);
+  const kind = KINDS.findIndex(k => (roll -= k.weight) < 0);
+  const count = kind === 0 ? 3 + Math.floor(Math.random() * 2) : 1;   // weak ones travel in groups
+  const group = nextZombie;
+  for (let i = 0; i < count && horde.size < HORDE_SIZE; i++) {
+    const spot = i ? openSpot(center.x, center.z, 5) : center;
+    if (!spot || !far(spot)) continue;
+    const looks = KINDS[kind].looks;
+    const z = addZombie(nextZombie++, kind, looks[Math.floor(Math.random() * looks.length)],
+      Math.floor(Math.random() * 3), spot.x, spot.z);
+    z.pack = group;
+  }
+}
+
+function think(z, dt, players) {
+  const info = KINDS[z.kind], p = z.group.position;
+  let nearest = null, distance = Infinity;
+  for (const player of players) {
+    const d = Math.hypot(player.position.x - p.x, player.position.z - p.z);
+    if (d < distance) { distance = d; nearest = player; }
+  }
+  // look for players a few times a second, not every frame
+  z.look_ -= dt;
+  if (z.look_ <= 0) {
+    z.look_ = 0.25 + Math.random() * 0.1;
+    const chasing = z.state === 'chase';
+    let visible = false;
+    if (nearest && distance < (chasing ? 35 : 18)) {
+      const facing = Math.cos(Math.atan2(nearest.position.x - p.x, nearest.position.z - p.z) - z.yaw);
+      visible = (chasing || distance < 6 || facing > -0.2) && canSee(z, nearest.position);
+    }
+    if (visible) {
+      z.state = 'chase';
+      z.target = nearest.id;
+      z.goal = nearest.position.clone();
+      z.seen = 0;
+    }
+  }
+  const target = players.find(t => t.id === z.target);
+  let speed = info.speed;
+  if (z.state === 'chase') {
+    z.seen += dt;
+    if (target && z.seen < 0.5) z.goal.copy(target.position);
+    if (!target || z.seen > 1.5) { z.state = 'search'; z.timer = 12; }
+  } else if (z.state === 'search') {
+    speed *= 0.7;
+    z.timer -= dt;
+    // go to where you were last seen, then poke around nearby
+    if (Math.hypot(z.goal.x - p.x, z.goal.z - p.z) < 1) z.goal = openSpot(z.goal.x, z.goal.z, 12) || z.goal;
+    if (z.timer <= 0) { z.state = 'wander'; z.goal = null; z.target = null; }
+  } else {
+    speed *= 0.35;
+    z.timer -= dt;
+    if (!z.goal || z.timer <= 0) { z.goal = openSpot(p.x, p.z, 20); z.timer = 4 + Math.random() * 8; }
+  }
+
+  z.cooldown -= dt;
+  const close = target && z.state === 'chase' && Math.hypot(target.position.x - p.x, target.position.z - p.z);
+  const reach = 0.75 * info.size;
+  if (target && z.state === 'chase' && close < reach + 0.25 && target.position.y < 2.4) {
+    if (z.cooldown <= 0) {
+      z.cooldown = 1.3;
+      z.attacks++;
+      strike(target.id, info.damage);
+    }
+    z.yaw = Math.atan2(target.position.x - p.x, target.position.z - p.z);
+    return;
+  }
+  if (!z.goal) return;
+  const dx = z.goal.x - p.x, dz = z.goal.z - p.z, gap = Math.hypot(dx, dz);
+  if (gap < 0.4) return;
+  // turn a bit to the side when something is in the way
+  z.detour -= dt;
+  const heading = Math.atan2(dx, dz) + (z.detour > 0 ? z.side * 1.35 : 0);
+  z.yaw = heading;
+  const step = Math.min(speed * dt, gap), oldX = p.x, oldZ = p.z;
+  p.x += Math.sin(heading) * step;
+  p.z += Math.cos(heading) * step;
+  const bump = pushOut(new THREE.Vector3(p.x, 0.6, p.z), 0.32 * info.size);
+  p.x = THREE.MathUtils.clamp(p.x + bump.x, -86, 86);
+  p.z = THREE.MathUtils.clamp(p.z + bump.z, -86, 86);
+  z.stuck = Math.hypot(p.x - oldX, p.z - oldZ) < step * 0.5 ? z.stuck + dt : 0;
+  if (z.stuck > 0.25) { z.stuck = 0; z.detour = 0.9; z.side = Math.random() < 0.5 ? -1 : 1; }
+}
+
+// a zombie landed a hit on a player
+function strike(id, damage) {
+  if (id === myId) getHurt(damage);
+  else guests.get(id)?.link.send({ t: 'hit', damage });
+}
+function getHurt(damage) {
+  if (mode !== 'survival' || deadTime > 0 || safeTime > 0) return;
+  health = Math.max(0, health - damage);
+  hurtTime = 0.3;
+  bloodTime = 1.6;
+  calmTime = 0;
+  sounds.hurt();
+  hands.forEach(h => buzz(h, 1, 120));
+}
+function respawnSurvivor() {
+  const spots = town.userData.nodes.map(n => new THREE.Vector3(n.x, 0, n.z));
+  const room = spot => Math.min(99, ...[...horde.values()].map(z => z.group.position.distanceTo(spot)));
+  const best = spots.reduce((a, b) => room(b) > room(a) ? b : a);
+  rig.position.set(best.x - camera.position.x, 0, best.z - camera.position.z);
+  velocity.set(0, 0, 0);
+  hands.forEach(h => h.anchor = h.last = null);
+  health = 100;
+  safeTime = 5;
+}
+
+// the host runs the zombies, everyone else just follows along
+function readHorde(list) {
+  if (!Array.isArray(list)) return;
+  const here = new Set();
+  for (const row of list.slice(0, HORDE_SIZE)) {
+    if (!numbers(row, 8)) continue;
+    const [id, kind, look, variant, x, z, yaw, attacks] = row;
+    if (!KINDS[kind] || !LOOKS[look] || ![0, 1, 2].includes(variant)) continue;
+    here.add(id);
+    const zombie = horde.get(id) || addZombie(id, kind, look, variant, x, z);
+    zombie.net = { x, z, yaw };
+    zombie.attacks = attacks;
+    nextZombie = Math.max(nextZombie, id + 1);
+  }
+  for (const zombie of [...horde.values()]) if (!here.has(zombie.id)) removeHordeZombie(zombie);
+}
+const round = v => Math.round(v * 100) / 100;
+function sendHorde() {
+  for (const [id, guest] of guests) {
+    const where = others.get(id)?.state?.h;
+    if (!where || !guest.link.open) continue;
+    const list = [];
+    for (const z of horde.values()) {
+      const p = z.group.position;
+      if (Math.hypot(p.x - where[0], p.z - where[2]) < 65)
+        list.push([z.id, z.kind, z.look, z.variant, round(p.x), round(p.z), round(z.yaw), z.attacks]);
+    }
+    guest.link.send({ t: 'z', list });
+  }
+}
+
+function updateHorde(dt, me) {
+  if (mode !== 'survival') return;
+  safeTime = Math.max(0, safeTime - dt);
+  // health slowly comes back once you have escaped
+  calmTime += dt;
+  if (calmTime > 8 && health > 0 && health < 100) { health = Math.min(100, health + dt * 3); }
+
+  // if matchmaking never answers, play alone
+  alone = netStatus === 'online' ? 0 : alone + dt;
+  const boss = !hostLink && (netStatus === 'online' || netStatus === 'offline' || alone > 10);
+  const players = boss ? hunted(me) : [];
+  if (boss) {
+    spawnWait -= dt;
+    if (spawnWait <= 0 && horde.size < HORDE_SIZE) {
+      // fill the map at the start, then trickle new ones in far away
+      for (let i = 0; i < 40 && horde.size < HORDE_SIZE; i++) spawnHorde(players, me, 25);
+      spawnWait = 20;
+    }
+  }
+  let growled = false;
+  for (const z of horde.values()) {
+    const info = KINDS[z.kind], p = z.group.position;
+    const before = p.clone();
+    const range = Math.hypot(p.x - me.x, p.z - me.z);
+    if (boss) {
+      // zombies far from every player update less often
+      z.wait = (z.wait || 0) + dt;
+      const near = players.some(t => Math.hypot(t.position.x - p.x, t.position.z - p.z) < 40);
+      if (near || z.wait > 0.2) { think(z, Math.min(z.wait, 0.2), players); z.wait = 0; }
+    } else if (z.net) {
+      const ease = 1 - Math.exp(-10 * dt);
+      p.x += (z.net.x - p.x) * ease;
+      p.z += (z.net.z - p.z) * ease;
+      z.yaw = z.net.yaw;
+    }
+    z.group.visible = range < 55;
+    if (!z.group.visible) continue;
+    z.body.castShadow = range < 12;
+    z.group.rotation.y += Math.atan2(Math.sin(z.yaw - z.group.rotation.y), Math.cos(z.yaw - z.group.rotation.y)) *
+      (1 - Math.exp(-10 * dt));
+    if (z.attacks !== z.lastAttack) { if (z.lastAttack !== undefined) z.lunge = 1; z.lastAttack = z.attacks; }
+    z.lunge = Math.max(0, z.lunge - dt * 2.5);
+    const moved = p.distanceTo(before);
+    z.walk += Math.min(moved, 0.3) * 5;
+    z.arms.forEach((arm, i) => {
+      const swing = moved > 0.0005 ? Math.max(0, Math.sin(z.walk + i * Math.PI)) * 0.55 : 0;
+      arm.rotation.x = -swing - z.lunge * 1.4;
+    });
+    p.y = moved > 0.0005 ? Math.abs(Math.sin(z.walk)) * 0.06 * info.size : 0;
+    if (range < 14 && !growled && performance.now() - lastGrowl > 1800 && Math.random() < dt * 0.8) {
+      zombieSound(z, me);
+      lastGrowl = performance.now();
+      growled = true;
+    }
+  }
+  hordeSend -= dt;
+  if (boss && hordeSend <= 0) { hordeSend = 0.1; sendHorde(); }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.033);
+  const playing = renderer.xr.isPresenting;
+  if (!playing && paused) closePauseMenu();
+  body.visible = pouch.visible = playing;
+  hud.visible = playing && mode !== 'menu';
+  pouch.visible = playing && mode === 'zombies';
+  if (playing && dt > 0) update(dt);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
